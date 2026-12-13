@@ -25,7 +25,7 @@ def prepare(moves=()):
 def snapshot(engine, board):
     s = engine.search
     return copy.deepcopy((board,s.sb,s.sw,s._direction_levels,s.gear,s.gear_progress,
-                          s._gear_active,s.zero_history,s.zero_active,engine.moves))
+                          s._gear_active,s._position_bits,s._symmetry_mismatches,engine.moves))
 
 
 class FixedMoveSearchTests(unittest.TestCase):
@@ -145,6 +145,7 @@ class FixedMoveSearchTests(unittest.TestCase):
             self.assertEqual(result['part4_result']['type'],'direct')
             self.assertEqual(result['part4_result']['move'],(7,7))
             self.assertEqual((row['score'],row['state']),(1000.,1))
+            self.assertEqual(engine.deep_search.last_temperature_kind, 'hard_terminal')
             self.assertIsNone(engine.deep_search._tree_root)
             self.assertEqual(snapshot(engine,board),before)
 

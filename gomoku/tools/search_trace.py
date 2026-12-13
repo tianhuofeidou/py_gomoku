@@ -44,10 +44,19 @@ class TraceRecorder:
         self.nodes[key] = (node, node_id)
         data = dict(parent=parent_id, move=move, origin=origin, mover=node.get('mover'))
         if parent is None:
-            data['board'] = list(node['board'])
+            data['board'] = self._board_cells(node['board'])
             data['base_moves'] = list(self.real_moves)
         self.event('node', node_id, **data)
         return node_id
+
+    @staticmethod
+    def _board_cells(key):
+        """录像schema仍保存行优先225格；兼容旧树节点的字节键。"""
+        if isinstance(key, (bytes, bytearray)):
+            return list(key)
+        black, white = key
+        return [1 if black >> i & 1 else 2 if white >> i & 1 else 0
+                for i in range(225)]
 
     def begin(self, moves, player, t0):
         self.round += 1
@@ -288,9 +297,9 @@ def debug_worker(commands, messages, running, stopping, moves):
                 if ended or player != 1+len(actual)%2 or not (0 <= r < 15 and 0 <= c < 15) or board[r][c]:
                     raise ValueError('载入局面的着法顺序、坐标或终局不合法')
                 board[r][c] = player
-                engine.on_move(board, r, c, player)
                 actual.append((r, c, player))
                 ended = check_win(board, r, c, player)
+            engine.reset(actual)
             recorder = TraceRecorder(send, checkpoint)
             engine.deep_search._debug_observer = recorder
             messages.put(('ready', dict(moves=actual, ended=ended)))
@@ -307,14 +316,17 @@ def debug_worker(commands, messages, running, stopping, moves):
                     seconds = command['seconds']
                     deadline = time.monotonic()+seconds if seconds > 0 else None
                     memory_cap = command['memory_mib']*1024*1024
-                    engine.deep_search.T0 = command['t0']
+                    deep = engine.deep_search
+                    deep.T0 = deep.OPENING_COLD_T0 = deep.MIDDLE_COLD_T0 = command['t0']
                     turn = 1+len(actual)%2
                     recorder.begin(actual, turn, engine.deep_search.T0)
                     result = engine.analyze_turn(board, turn)
                     part = result['part4_result']
                     recorder.record('complete', engine.deep_search._tree_root,
                         selected_move=part['move'], ranked=part['ranked'], result_type=part['type'],
-                        opening_source=engine.opening_source, cache_stats=dict(engine.deep_search.cache_stats))
+                        opening_source=engine.opening_source, cache_stats=dict(deep.cache_stats),
+                        temperature_kind=deep.last_temperature_kind,
+                        continuation_base=deep.CONTINUE_BASE)
                     flush()
                     deadline = None
                     messages.put(('done', dict(move=part['move'], ranked=part['ranked'],

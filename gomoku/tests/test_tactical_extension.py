@@ -12,7 +12,7 @@ from gomoku.core.utils import BLACK, WHITE, empty_board
 def snapshot(engine, board):
     s = engine.search
     return copy.deepcopy((board, engine.moves, s.sb, s.sw, s._direction_levels,
-                          s.zero_history, s.zero_active, s.gear))
+                          s.gear_progress, s._gear_active, s.gear))
 
 
 class Observer:

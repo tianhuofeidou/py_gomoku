@@ -107,10 +107,12 @@ def _engine_fingerprint():
     files = [
         'core/pattern.py',
         'core/search.py',
+        'core/ordinary_selector.py',
         'core/deep_search.py',
         'core/engine.py',
         'core/opening_book.py',
         'core/opening_book_data.py',
+        'core/opening_book_front.py',
         'core/utils.py',
     ]
     h = hashlib.sha256()
@@ -130,11 +132,15 @@ def _book_fingerprint():
     """开局库数据指纹：库变了，开局阶段的选择就可能不同，复测要重跑。"""
     import hashlib
     root = os.path.dirname(os.path.abspath(__file__))
-    fp = os.path.join(root, 'core', 'opening_book_data.py')
-    if not os.path.exists(fp):
-        return None
-    with open(fp, 'rb') as f:
-        return hashlib.sha256(f.read()).hexdigest()[:16]
+    digest = hashlib.sha256()
+    for name in ('opening_book_data.py', 'opening_book_front.py'):
+        fp = os.path.join(root, 'core', name)
+        if not os.path.exists(fp):
+            return None
+        digest.update(name.encode('utf-8'))
+        with open(fp, 'rb') as f:
+            digest.update(hashlib.sha256(f.read()).digest())
+    return digest.hexdigest()[:16]
 
 
 def current_fingerprint():
@@ -633,6 +639,8 @@ def evaluate_status(case, fingerprint=None, batch_total=None):
     """
     active = case.get('retestBatch')
     if active:
+        if fingerprint is not None and not _fp_matches(active['fingerprint'], fingerprint):
+            return 'pending'
         batch = [r for r in case.get('retests', []) if r.get('batchId') == active['id']]
         expected = set(active['expectedStarts'])
         if ({r.get('startPly') for r in batch} != expected
@@ -668,7 +676,9 @@ def _record_retest(case, result, store, batch_total=None, batch_id=None):
         rets.append(result)
         c['updatedAt'] = result['at']
         # 状态只由"本批次"决定，历史记录保留但不参与判定。
-        c['status'] = evaluate_status(c, result.get('fingerprint'), batch_total=batch_total)
+        active = c.get('retestBatch')
+        if not active or result.get('batchId') == active['id']:
+            c['status'] = evaluate_status(c, result.get('fingerprint'), batch_total=batch_total)
         if own:
             save_store(data)
         break
@@ -680,20 +690,24 @@ def _record_retest(case, result, store, batch_total=None, batch_id=None):
 # ---------------------------------------------------------------------------
 
 def _fp_matches(a, b):
-    """比较两个指纹是否"引擎与开局库都相同"。"""
+    """比较两个指纹的引擎、开局库和规则。"""
     if not a or not b:
         return False
     eng_a = (a.get('engine') or {}).get('digest')
     eng_b = (b.get('engine') or {}).get('digest')
-    return eng_a is not None and eng_a == eng_b and a.get('book') == b.get('book')
+    return (eng_a is not None and eng_a == eng_b and a.get('book') == b.get('book')
+            and a.get('rule') == b.get('rule'))
 
 
 def last_tested_fingerprint(case):
     """案例最近一次复测所用的指纹。
 
-    优先取最后一条 retest 的指纹；没有复测过就退回收录时的指纹。
+    优先取活动轮次；旧存档取最近复测或收录时的指纹。
     **不能用收录指纹判断"是否已测过当前版本"**——收录之后可能已经复测过多轮。
     """
+    active = case.get('retestBatch')
+    if active:
+        return active['fingerprint']  # 弃用轮次的迟到结果只追加历史。
     rets = case.get('retests') or []
     for r in reversed(rets):
         fp = r.get('fingerprint')

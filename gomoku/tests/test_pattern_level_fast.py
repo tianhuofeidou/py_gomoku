@@ -4,7 +4,7 @@
 `Search._eval` 现在只取每方向档位（`_direction_level`），不再构造棋型记录、
 不算子类名与 gap_sides。它必须与改前的口径**严格等价**：
 
-    analyze_point 的记录 → 每方向取 DIR_LEVEL 最小值 → _classify_levels
+    analyze_direction 的记录及独立五格窗口 → 每个方向档位 → _classify_levels
 
 任何不等价都会静默改变状态表编号，进而改变候选分、攻防档位与叶子评估。
 本文件同时钉住三条最容易改错的分支：
@@ -23,7 +23,7 @@ import unittest
 
 from gomoku.core.engine import Engine
 from gomoku.core.pattern import PatternAnalyzer
-from gomoku.core.search import DIR_LEVEL, Search
+from gomoku.core.search import DIR_DOUBLE_FOUR, DIR_LEVEL, Search
 from gomoku.core.utils import BLACK, DIRECTIONS, EMPTY, SIZE, WHITE, empty_board, place
 
 # 抽样规模：完整线型空间是 3^14 = 4,782,969，CI 里用抽样 + 边界穷举覆盖。
@@ -32,32 +32,33 @@ EVAL_BOARDS = 3
 
 
 def reference_eval(self, board, r, c, player):
-    """改前 `_eval` 的逐字复刻，作为整点比对基准。"""
     board[r][c] = player
     try:
-        recs = self.pattern.analyze_point(board, r, c, player)
-        levels = []
-        for (dr, dc) in DIRECTIONS:
-            dir_level = 5
-            for rec in recs:
-                if rec['dir'] != (dr, dc):
-                    continue
-                lv = DIR_LEVEL.get(rec['parent'], 5)
-                if lv < dir_level:
-                    dir_level = lv
-            levels.append(dir_level)
+        levels = [reference_direction_level(self, board, r, c, player, dr, dc)
+                  for dr, dc in DIRECTIONS]
         return self._classify_levels(levels)
     finally:
         board[r][c] = EMPTY
 
 
 def reference_direction_level(self, board, r, c, player, dr, dc):
-    """改前 `_eval` 对单个方向的贡献：记录取 DIR_LEVEL 最小值。"""
+    """单轴几何档位，并用独立窗口枚举识别同轴双四。"""
     best = 5
     for rec in self.pattern.analyze_direction(board, r, c, player, dr, dc):
         lv = DIR_LEVEL.get(rec['parent'], 5)
         if lv < best:
             best = lv
+    if best == DIR_LEVEL['SLEEP4']:
+        wins = set()
+        for start in range(-4, 1):
+            coords = [(r + k * dr, c + k * dc) for k in range(start, start + 5)]
+            if any(not (0 <= rr < SIZE and 0 <= cc < SIZE) for rr, cc in coords):
+                continue
+            cells = [board[rr][cc] for rr, cc in coords]
+            if cells.count(player) == 4 and EMPTY in cells:
+                wins.add(coords[cells.index(EMPTY)])
+        if len(wins) >= 2:
+            return DIR_DOUBLE_FOUR
     return best
 
 

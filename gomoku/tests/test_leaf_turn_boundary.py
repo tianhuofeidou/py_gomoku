@@ -66,7 +66,7 @@ class LeafTurnBoundaryTest(unittest.TestCase):
                         engine.on_move(board, r, c, player)
                     before = copy.deepcopy((board, engine.moves, engine.search.sb, engine.search.sw,
                         engine.search._direction_levels, engine.search.gear,
-                        engine.search.zero_history, engine.search.zero_active))
+                        engine.search.gear_progress, engine.search._gear_active))
                     leaves = capture_leaves(engine.deep_search)
                     def fixed_reply(b, player, with_score=False):
                         # 冻结待测应手H4，隔离普通选点政策；若发生普通补手直接失败。
@@ -89,7 +89,7 @@ class LeafTurnBoundaryTest(unittest.TestCase):
                     self.assertTrue(all(r['score'] > -920 for r in stale))
                     self.assertEqual((board, engine.moves, engine.search.sb, engine.search.sw,
                         engine.search._direction_levels, engine.search.gear,
-                        engine.search.zero_history, engine.search.zero_active), before)
+                        engine.search.gear_progress, engine.search._gear_active), before)
                     self.assertIsNone(engine.deep_search._root_pass)
 
     def test_tptc_forced_g2_block_is_free_even_with_no_attacking_subclass(self):
@@ -115,7 +115,7 @@ class LeafTurnBoundaryTest(unittest.TestCase):
                     self.assertEqual(state[point('G2')[0]][point('G2')[1]], 17)
                     before = copy.deepcopy((board, engine.moves, engine.search.sb, engine.search.sw,
                         engine.search._direction_levels, engine.search.gear,
-                        engine.search.zero_history, engine.search.zero_active))
+                        engine.search.gear_progress, engine.search._gear_active))
                     leaves = capture_leaves(deep)
                     deep.rank_candidates(board, points, defender, complete_scores=complete)
                     self.assertEqual(len(leaves), 1)
@@ -125,7 +125,7 @@ class LeafTurnBoundaryTest(unittest.TestCase):
                     self.assertIsNone(leaves[0]['next_reason'])
                     self.assertEqual((board, engine.moves, engine.search.sb, engine.search.sw,
                         engine.search._direction_levels, engine.search.gear,
-                        engine.search.zero_history, engine.search.zero_active), before)
+                        engine.search.gear_progress, engine.search._gear_active), before)
                     self.assertIsNone(deep._root_pass)
 
     def test_opponent_actual_five_is_terminal_without_extra_reply(self):

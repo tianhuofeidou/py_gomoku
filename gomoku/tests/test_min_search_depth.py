@@ -22,7 +22,7 @@ class Observer:
 def state(engine,board):
     s=engine.search
     return copy.deepcopy((board,engine.moves,s.sb,s.sw,s._direction_levels,s.gear,s.gear_progress,
-                          s.zero_history,s.zero_active,s._gear_active))
+                          s._position_bits,s._symmetry_mismatches,s._gear_active))
 
 
 class MinSearchDepthTests(unittest.TestCase):

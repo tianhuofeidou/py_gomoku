@@ -95,6 +95,9 @@ class D34DefensibleTest(unittest.TestCase):
         """D11 的成五点是 E10，而 E10 是黑棋的活四格（反四）→ 判可防。"""
         engine, board = build(35)
         self.assertTrue(engine.search._d34_is_defensible(board, D11[0], D11[1], WHITE))
+        r, c = D11
+        self.assertEqual(engine.search.sw[r][c], 3)
+        self.assertIn(engine.search._decision_subclass(board, r, c, WHITE, 3), (5, 6, 7, 8))
         self.assertEqual(engine.search._five_points(
             self._board_with(board, D11, WHITE), D11[0], D11[1], WHITE), [E10])
 

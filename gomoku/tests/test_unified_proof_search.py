@@ -5,6 +5,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 
 from gomoku.core.engine import Engine
+from gomoku.core.opening_book import OpeningBook
 from gomoku.core.deep_search import DeepSearch
 from gomoku.core.utils import BLACK, WHITE, empty_board
 
@@ -17,6 +18,9 @@ class UnifiedProofSearchTest(unittest.TestCase):
 
     def fixture(self, player=BLACK, all_lose=False, first_wins=False):
         e=Engine()
+        # 合成候选独立验证硬态续推，去掉前五手接管与普通谱库补点。
+        e._opening_candidates = lambda *args: None
+        e.opening_book = OpeningBook(())
         d=e.deep_search
         d.T0=0.
         board=empty_board()
@@ -54,7 +58,7 @@ class UnifiedProofSearchTest(unittest.TestCase):
 
     def snapshot(self,e,board):
         s=e.search
-        return copy.deepcopy((board,e.moves,s.sb,s.sw,s._direction_levels,s.zero_history,s.zero_active,s.gear))
+        return copy.deepcopy((board,e.moves,s.sb,s.sw,s._direction_levels,s.gear_progress,s._gear_active,s.gear))
 
     def test_four_layers_existential_and_universal_proof_both_colors(self):
         for player in (BLACK,WHITE):

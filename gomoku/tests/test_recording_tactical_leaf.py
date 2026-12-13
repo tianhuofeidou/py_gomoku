@@ -21,7 +21,7 @@ class RecordingTacticalLeafTest(unittest.TestCase):
                         board[r][c]=p
                     search=Search(PatternAnalyzer());search.rebuild_all(board)
                     before=copy.deepcopy((board,search.sb,search.sw,search._direction_levels,
-                                          search.gear,search.zero_history,search.zero_active))
+                                          search.gear,search.gear_progress,search._gear_active))
                     with T.parameter_scope(base,80):
                         recorder=T.RecordingSearch(search,record=True)
                         with patch.object(recorder,'_tactical_result',return_value=('opp-d33',{(0,0):100.})):
@@ -38,4 +38,4 @@ class RecordingTacticalLeafTest(unittest.TestCase):
                             actual=fresh._tactical_budget_score(board,turn,main)
                         self.assertAlmostEqual(T.replay_row(row,changed)[0],actual,places=7)
                     self.assertEqual((board,search.sb,search.sw,search._direction_levels,
-                                      search.gear,search.zero_history,search.zero_active),before)
+                                      search.gear,search.gear_progress,search._gear_active),before)

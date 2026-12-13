@@ -55,9 +55,10 @@ def cd(r, c):
 class Engine(object):
     """一个协议引擎子进程（管理器视角）。"""
 
-    def __init__(self, name, command, timeout_turn=30000, timeout_match=0):
+    def __init__(self, name, command, timeout_turn=30000, timeout_match=0, *,
+                 cwd=None, creationflags=0):
         self.name = name
-        self.command = shlex.split(command, posix=False)
+        self.command = shlex.split(command, posix=False) if isinstance(command, str) else list(command)
         self.timeout_turn = timeout_turn
         self.time_left = None
         self.timed_out = False
@@ -66,13 +67,13 @@ class Engine(object):
         self.last_reply = ''
         # Gomocup 约定：引擎可执行文件以 pbrain- 开头，且通常需要在自己的目录下工作
         # （数据文件、日志都放在那里）。python -m 这类命令不满足该前缀，保持继承 cwd。
-        cwd = None
         exe = self.command[0] if self.command else ''
-        if os.path.basename(exe).lower().startswith('pbrain-'):
+        if cwd is None and os.path.basename(exe).lower().startswith('pbrain-'):
             cwd = os.path.dirname(os.path.abspath(exe))
         self.proc = subprocess.Popen(
             self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding='utf-8', bufsize=1, cwd=cwd)
+            stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace',
+            bufsize=1, cwd=cwd, creationflags=creationflags)
         self.last_ms = 0.0
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
         self._reader.start()
@@ -85,7 +86,7 @@ class Engine(object):
         finally:
             self._lines.put((time.perf_counter(), None))
 
-    def start_game(self, size, timeout_turn, timeout_match=0, max_memory=0, rule=0):
+    def start_game(self, size, timeout_turn, timeout_match=0, max_memory=0, rule=0, *, game_type=1):
         """按协议开一局：START → 校验 OK → INFO 各项。
 
         rule：bitmask（0=五连以上即胜的 Freestyle，1=恰好五连，4=连珠，8=caro）。
@@ -112,7 +113,7 @@ class Engine(object):
         self.send('INFO timeout_turn %d' % timeout_turn)
         self.send('INFO timeout_match %d' % timeout_match)
         self.send('INFO max_memory %d' % max_memory)
-        self.send('INFO game_type 1')          # 1 = 对手是程序
+        self.send('INFO game_type %d' % game_type)  # 0 = 人类，1 = 程序
         self.send('INFO rule %d' % rule)
         return True
 
@@ -182,17 +183,20 @@ class Engine(object):
         if head in ('ERROR', 'UNKNOWN'):
             return None, None, self.last_ms
         try:
-            xs, ys = reply.split(',')[:2]
+            xs, ys = reply.split(',')
             return int(ys), int(xs), self.last_ms      # 协议 (X,Y) → 内核 (r,c)
         except ValueError:
             return None, None, self.last_ms
 
-    def close(self):
+    def close(self, *, force=False):
         if self._closed:
             return
         self._closed = True
-        if self.timed_out and self.proc.poll() is None:
-            self.proc.kill()
+        if (force or self.timed_out) and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except ProcessLookupError:
+                pass
         try:
             self.send('END')
         except Exception:

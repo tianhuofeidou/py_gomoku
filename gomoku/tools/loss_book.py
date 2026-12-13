@@ -175,15 +175,15 @@ def cmd_locate(args):
 
 
 def cmd_retest(args):
-    cases = lb.list_cases(status='pending', store=None)
-    if args.stale:
-        cases = lb.list_cases(status='pending', fingerprint=lb.current_fingerprint(), store=None)
+    fingerprint = lb.current_fingerprint()
+    cases = (lb.list_cases(fingerprint=fingerprint) if args.stale
+             else lb.list_cases(status='pending'))
     if args.id:
         cases = [c for c in cases if c['id'].startswith(args.id)]
     if not cases:
         print('（没有需要复测的案例）')
         return 0
-    print('将对 %d 例执行附近节点重赛（当前指纹 %s）\n' % (len(cases), _fmt_fp(lb.current_fingerprint())))
+    print('将对 %d 例执行附近节点重赛（当前指纹 %s）\n' % (len(cases), _fmt_fp(fingerprint)))
     agg = {}
     for c in cases:
         if not (c.get('suspects') or c.get('manualPly')):
@@ -194,7 +194,7 @@ def cmd_retest(args):
         if not starts:
             print('%s 没有有效复测起点' % c['id'][:8])
             continue
-        batch = lb.begin_retest_batch(c, starts)
+        batch = lb.begin_retest_batch(c, starts, fingerprint=fingerprint)
         total = len(starts)
         tested = 0
         for st in starts:

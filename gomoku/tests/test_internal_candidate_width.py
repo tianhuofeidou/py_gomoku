@@ -139,8 +139,8 @@ class InternalCandidateWidthTest(unittest.TestCase):
 
         def snapshot():
             return copy.deepcopy((board, engine.moves, search.sb, search.sw,
-                                  search._direction_levels, search.zero_history,
-                                  search.zero_active, search.gear,
+                                  search._direction_levels, search._position_bits,
+                                  search._symmetry_mismatches, search.gear,
                                   search.gear_progress, search._gear_active))
 
         before = snapshot()
@@ -182,8 +182,9 @@ class InternalCandidateWidthTest(unittest.TestCase):
         orig_fb = Search._fallback_by_count
 
         def record_fb(self, b, attack_n, defend_n, player=WHITE,
-                      with_score=False):
-            out = orig_fb(self, b, attack_n, defend_n, player, with_score)
+                      with_score=False, **kwargs):
+            out = orig_fb(self, b, attack_n, defend_n, player, with_score,
+                          **kwargs)
             fallback_calls.append(
                 (attack_n, defend_n, len(out),
                  ORDINARY_GEAR_PROFILE[self._ordinary_gear(player)]))
@@ -197,7 +198,7 @@ class InternalCandidateWidthTest(unittest.TestCase):
             plies_seen.append(plies)
             return out
 
-        points = engine.search._fallback(board, player=BLACK, with_score=True)
+        points = engine.search._fallback_by_count(board, 3, 2, player=BLACK, with_score=True)
         with patch.object(Search, '_fallback_by_count', record_fb), \
                 patch.object(DeepSearch, '_candidate_points', record_cp):
             rows = engine.deep_search.rank_candidates(
@@ -251,8 +252,9 @@ class InternalCandidateWidthTest(unittest.TestCase):
 
         def snapshot():
             return copy.deepcopy((board, engine.moves, search.sb, search.sw,
-                                  search._direction_levels, search.zero_history,
-                                  search.zero_active, search.gear))
+                                  search._direction_levels, search._position_bits,
+                                  search._symmetry_mismatches, search.gear,
+                                  search.gear_progress, search._gear_active))
 
         before = snapshot()
         points = ordinary_points(search, board, WHITE)

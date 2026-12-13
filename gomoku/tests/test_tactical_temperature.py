@@ -15,7 +15,7 @@ def snapshot(engine, board):
     search = engine.search
     return copy.deepcopy((board, engine.moves, search.sb, search.sw,
                           search._direction_levels, search.gear,
-                          search.zero_history, search.zero_active))
+                          search.gear_progress, search._gear_active))
 
 
 class TacticalTemperatureTest(unittest.TestCase):

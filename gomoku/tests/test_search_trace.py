@@ -56,6 +56,20 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(len(recorder.nodes), 2)
         json.dumps(events, allow_nan=False)
 
+    def test_position_bitmap_is_exported_as_225_cells_and_legacy_bytes_work(self):
+        events = []
+        recorder = TraceRecorder(events.append)
+        bitmap_node = dict(board=(1 << 112, 1 << 111), children={})
+        legacy_node = dict(board=bytes([1] + [0] * 224), children={})
+        recorder.record('root', bitmap_node)
+        recorder.record('root', legacy_node)
+        boards = [event['board'] for event in events if event['kind'] == 'node']
+        self.assertEqual(boards[0][112], 1)
+        self.assertEqual(boards[0][111], 2)
+        self.assertEqual(len(boards[0]), 225)
+        self.assertEqual(boards[1][0], 1)
+        self.assertEqual(len(boards[1]), 225)
+
     def test_observer_preserves_cold_results_and_rolls_back(self):
         events = []
         recorder = TraceRecorder(events.append)
@@ -204,7 +218,11 @@ class TraceTest(unittest.TestCase):
                     complete=True
                     break
             self.assertTrue(complete)
-            self.assertTrue(any(e['kind']=='complete' for e in seen))
+            complete_event = next(e for e in seen if e['kind'] == 'complete')
+            first_step = next(e for e in seen if e['kind'] == 'temperature')
+            self.assertEqual(first_step['temperature_before'], 20.)
+            self.assertEqual(complete_event['temperature_kind'], 'middle_cold')
+            self.assertEqual(complete_event['continuation_base'], 64.)
             json.dumps(seen, allow_nan=False)
             stopping.set()
             running.set()

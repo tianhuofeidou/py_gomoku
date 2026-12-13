@@ -78,7 +78,7 @@ class SearchTreePanel(ttk.Frame):
         self.pause_button.pack(side=tk.LEFT, padx=4)
         self.stop_button = ttk.Button(controls, text='停止搜索', command=self._stop)
         self.stop_button.pack(side=tk.LEFT)
-        for label, var, width in [('T0', self.t0, 6), ('墙钟上限秒（0不限）', self.seconds, 6),
+        for label, var, width in [('冷启动 T0', self.t0, 6), ('墙钟上限秒（0不限）', self.seconds, 6),
                                   ('内存MiB', self.memory, 6)]:
             ttk.Label(controls, text=label).pack(side=tk.LEFT, padx=(10, 2))
             ttk.Entry(controls, textvariable=var, width=width).pack(side=tk.LEFT)
@@ -475,7 +475,8 @@ class SearchTreePanel(ttk.Frame):
         labels = dict(reason='候选来源', turn='接下来行棋方', weight='原权重', score='分数',
             complete='分数是否完整', temperature_before='扣温前', temperature='当前记录温度',
             cost='本步实际扣温', tactical='落子前战术身份', tactical_count='累计战术步',
-            leaf_end_reason='结束原因', old_temperature='旧叶子温度', round_t0='本轮T0',
+            leaf_end_reason='结束原因', old_temperature='旧叶子温度', round_t0='配置冷温',
+            continuation_base='续温基础信用', current_depth='当前根距离',
             blocked='续推是否被拦截', old_depth='旧深度', old_score='旧叶子分', path_weight='路径权重',
             cached='是否缓存', before_move='落子前相位', origin='来源')
         if 'state' in value:

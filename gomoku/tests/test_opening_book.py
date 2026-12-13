@@ -302,7 +302,7 @@ class OpeningBookTest(unittest.TestCase):
         for symmetry in range(8):
             engine._opening_symmetry = symmetry
             with (patch.object(engine.search, 'tactical_candidates', return_value=(None, {})),
-                  patch.object(engine.search, '_fallback', return_value=points),
+                  patch.object(engine.search, '_ordinary_candidates', return_value=points),
                   patch.object(engine.deep_search, 'rank_candidates', return_value=[]) as rank):
                 engine.analyze_turn(board, BLACK)
             self.assertIn(desired, rank.call_args.args[1])

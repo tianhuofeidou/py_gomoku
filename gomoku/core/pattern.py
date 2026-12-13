@@ -201,9 +201,9 @@ class PatternAnalyzer:
         mid = stones - left_seg - right_seg
 
         return [
-            {'stones': left_seg + mid, 'gap_location': l_loc,
+            {'stones': left_seg + mid, 'gap_location': l_loc, 'gap_sides': (left_seg, mid),
              'l_edge': l_edge, 'r_edge': [r_loc, 4]},
-            {'stones': mid + right_seg, 'gap_location': r_loc,
+            {'stones': mid + right_seg, 'gap_location': r_loc, 'gap_sides': (mid, right_seg),
              'l_edge': [l_loc, 4], 'r_edge': r_edge},
         ]
 
@@ -293,7 +293,7 @@ class PatternAnalyzer:
                 'r_edge': item['r_edge'],
                 'parent': self._classify(item),
                 'dir': (dr, dc),
-                'gap_sides': gap_sides,
+                'gap_sides': item.get('gap_sides', gap_sides),
             }
             rec['sub_id'] = self._subclass(rec['parent'], rec)
             rec['sub_name'] = self.subclass_table[self.parent_id_of[rec['parent']]][rec['sub_id']]

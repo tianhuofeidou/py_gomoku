@@ -17,7 +17,7 @@ class TacticalBatchTest(unittest.TestCase):
     def snapshot(self, e, board):
         s = e.search
         return copy.deepcopy((board, e.moves, s.sb, s.sw, s._direction_levels,
-                              s.zero_history, s.zero_active, s.gear))
+                              s.gear_progress, s._gear_active, s.gear))
 
     def fixture(self, player=BLACK, root_many=False):
         e = Engine()
@@ -140,6 +140,34 @@ class TacticalBatchTest(unittest.TestCase):
         reference.deep_search.TACTICAL_BATCH_SIZE = 7
         full = reference.deep_search.rank_candidates(ref_board, points, BLACK)
         self.assertEqual(rows, full)
+
+    def test_warm_root_checks_next_batch_if_all_open_edges_lose(self):
+        for last_state in (DeepSearch.STATE_NONE, DeepSearch.STATE_WIN, DeepSearch.STATE_LOSE):
+            with self.subTest(last_state=last_state):
+                e, board, _ = self.fixture(root_many=True)
+                d = e.deep_search
+                points = {p: 100. - i for i, p in enumerate(self.POINTS)}
+                d.rank_candidates(board, points, BLACK)
+                root = d._tree_root
+                for child in root['children'].values():
+                    d._store_cached_move(child, -1000., d.STATE_LOSE, 0, 1, 1, BLACK)
+                resume = d._continue_cached_move
+
+                def finish(b, node, player, branch, contexts, temperature, weight):
+                    if not branch:
+                        return resume(b, node, player, branch, contexts, temperature, weight)
+                    state = last_state if branch[-1][:2] == self.POINTS[-1] else d.STATE_LOSE
+                    d._store_cached_move(node, 5., state, 0, int(state == d.STATE_LOSE), 1, player)
+                    return node['move_result']
+
+                d._tree_epoch += 1
+                with patch.object(d, '_continue_cached_move', side_effect=finish):
+                    _points, _reason, rows = d.cached_turn(board, BLACK)
+                self.assertEqual(len(rows), 7)
+                self.assertEqual(rows[0]['state'], last_state)
+                expected = self.POINTS[0] if last_state == d.STATE_LOSE else self.POINTS[-1]
+                self.assertEqual((rows[0]['r'], rows[0]['c']), expected)
+                self.assertEqual(root['pending_edges'], ())
 
     def aggregate(self, states):
         d = Engine().deep_search

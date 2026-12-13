@@ -28,10 +28,24 @@ from gomoku.tools import tune_params as T
 
 SCHEMA = 1
 ROOT = Path(__file__).resolve().parents[1]
+_RETIRED_PARAMETER_KEYS = frozenset({
+    'gear_a1', 'gear_a2', 'gear_b', 'gear_zero', 'gear_window',
+    'threshold_0', 'threshold_1', 'threshold_2',
+})
 
 
 def read_json(path):
     return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def _parameter_values(values):
+    """旧参数字典只忽略确切的退役字段；不迁移源码或实验指纹。"""
+    if not isinstance(values, dict):
+        raise ValueError('参数必须是字典')
+    active = {k: v for k, v in values.items() if k not in _RETIRED_PARAMETER_KEYS}
+    if active.keys() != {k for keys in T.GROUPS.values() for k in keys}:
+        raise ValueError('参数字段不完整或包含未知字段')
+    return active
 
 
 def write_json(path, data):
@@ -555,7 +569,7 @@ def _run_locked(args, out):
                            deadline, args.max_queries)
     groups = args.groups.split(',')
     if len(set(groups)) != len(groups) or any(g not in T.GROUPS for g in groups):
-        raise ValueError('groups 应为 leaf,score,gear,search 的无重复子集')
+        raise ValueError('groups 应为 leaf,score,search 的无重复子集')
     settings = dict(t0=args.t0, node_limit=args.node_limit, search_seconds=args.search_seconds,
                     margin=args.margin, cost_ratio=args.cost_ratio, time_ratio=args.time_ratio)
     if args.positions_file:
@@ -680,7 +694,11 @@ def evaluate_test(args):
         source = source_fingerprint()
         if data['source'] != source or data['experiment'] != T.digest(checkpoint['identity']):
             raise ValueError('参数文件不属于此源码/实验')
-        T.validate(data['params'], checkpoint['baseline'])
+        baseline = _parameter_values(checkpoint['baseline'])
+        if 'baseline' in data:
+            _parameter_values(data['baseline'])
+        params = _parameter_values(data['params'])
+        T.validate(params, baseline)
         deadline = time.monotonic() + args.max_seconds
         identity = checkpoint['identity']['teacher']
         teacher = RapfiTeacher(args.teacher, out, identity['nodes'], identity['milliseconds'],
@@ -692,7 +710,6 @@ def evaluate_test(args):
             raise ValueError('测试数据与原实验不一致')
         experiment = Experiment(out, checkpoint['identity']['settings'], dataset['positions'],
                                 teacher, source, deadline)
-        baseline, params = checkpoint['baseline'], data['params']
         a = experiment.metrics(experiment.cases(baseline, 'test'), baseline)
         b = experiment.metrics(experiment.cases(params, 'test'), params)
         result = dict(source=source, params=T.digest(data), baseline=a, candidate=b,
@@ -742,7 +759,7 @@ def main(argv=None):
             p.add_argument('--search-seconds', type=positive, default=15)
             p.add_argument('--node-limit', type=positive_int, default=50000)
             p.add_argument('--t0', type=positive, default=80)
-            p.add_argument('--groups', default='leaf,score')
+            p.add_argument('--groups', default='leaf,score', help='leaf,score,search 的无重复子集（默认 leaf,score）')
             p.add_argument('--rounds', type=positive_int, default=2)
             p.add_argument('--trials', type=positive_int, default=4)
             p.add_argument('--leaf-steps', type=positive_int, default=300)
@@ -790,11 +807,12 @@ def main(argv=None):
             data = read_json(args.params)
             if data['schema'] != SCHEMA or data['source'] != source_fingerprint():
                 raise ValueError('参数与当前源码不匹配，请重新验证')
-            T.validate(data['params'], data['baseline'])
+            params = _parameter_values(data['params'])
+            T.validate(params, _parameter_values(data['baseline']))
             from gomoku import protocol as P
             os.environ['DSH_GOMOKU_GA'] = '0'
             print('实验参数已显式加载；此入口用于配对对战验收。', file=sys.stderr, flush=True)
-            with T.parameter_scope(data['params'], data['t0']):
+            with T.parameter_scope(params, data['t0']):
                 return P.run()
         return 0
     except (ValueError, KeyError, OSError, RuntimeError) as exc:

@@ -21,7 +21,7 @@ class StateBackpropTest(unittest.TestCase):
         deep._pattern_temperature_weight = lambda *args: 100.0
         board = empty_board()
         before = copy.deepcopy((board, engine.search.sb, engine.search.sw,
-                                engine.search.gear, engine.search.zero_history))
+                                engine.search.gear, engine.search.gear_progress))
         root = (7, 7)
         first, second = (6, 6), (6, 8)
         good, bad, unclear = (5, 5), (5, 7), (5, 9)
@@ -63,7 +63,7 @@ class StateBackpropTest(unittest.TestCase):
                     'win': 1000.0, 'lose': -1000.0, 'stale': 17.0}[status]):
             ranked = deep.rank_candidates(board, {root: 100.0}, player)
         self.assertEqual(before, (board, engine.search.sb, engine.search.sw,
-                                  engine.search.gear, engine.search.zero_history))
+                                  engine.search.gear, engine.search.gear_progress))
         self.assertEqual(engine.moves, [])
         result = ranked[0]
         self.assertEqual(result['forced'], deep._state_forced(result['state']))

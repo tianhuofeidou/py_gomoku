@@ -18,7 +18,9 @@ def rebuild_states(search, board):
 
 def play_from(board, to_move, e_turn, e_opp, t0, max_moves=60):
     """从给定局面开始：to_move 方用 e_turn，对方用 e_opp。返回胜负视角。"""
-    DeepSearch.T0 = t0
+    for engine in (e_turn, e_opp):
+        deep = engine.deep_search
+        deep.T0 = deep.OPENING_COLD_T0 = deep.MIDDLE_COLD_T0 = t0
     b = [row[:] for row in board]
     e_turn_board = [row[:] for row in board]
     e_opp_board = [row[:] for row in board]

@@ -47,7 +47,7 @@ class CompoundDefenseTest(unittest.TestCase):
         search,board,buckets,groups,common,only_a,only_b=controls(counters=[(5,5)])
         groups[buckets['w_vcf'][0]]={only_a:90.}
         groups[buckets['w_vcf'][1]]={only_b:80.}
-        with patch.object(search,'candidates',return_value=buckets),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
+        with patch.object(search,'_tactical_points',side_effect=lambda _,key:buckets[key]),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
             self.assertEqual(search.tactical_candidates(board,1),('opp-vcf',{only_a:90.}))
 
     def test_ordinary_empty_candidates_are_not_declared_losing(self):
@@ -74,7 +74,7 @@ class CompoundDefenseTest(unittest.TestCase):
         for pair in zip(black,white):
             for r,c,p in pair:
                 current[r][c]=p;engine.on_move(current,r,c,p)
-        before=copy.deepcopy((current,engine.moves,engine.search.sb,engine.search.sw,engine.search.zero_history))
+        before=copy.deepcopy((current,engine.moves,engine.search.sb,engine.search.sw,engine.search.gear_progress))
         events=[];engine.deep_search._debug_observer=TraceRecorder(events.append)
         result=engine.analyze_turn(current,1)
         row=result['part4_result']['ranked'][0]
@@ -93,7 +93,7 @@ class CompoundDefenseTest(unittest.TestCase):
         self.assertEqual(second['part4_result']['move'],result['part4_result']['move'])
         self.assertIs(engine.deep_search._tree_root,root)
         self.assertFalse(any(e['kind'] in ('enter','candidates','resume') for e in events[count:]))
-        self.assertEqual((current,engine.moves,engine.search.sb,engine.search.sw,engine.search.zero_history),before)
+        self.assertEqual((current,engine.moves,engine.search.sb,engine.search.sw,engine.search.gear_progress),before)
 
     def test_recursive_no_defense_is_not_unknown_or_temperature_cutoff(self):
         engine=Engine();board=[[0]*15 for _ in range(15)]
@@ -136,28 +136,28 @@ class CompoundDefenseTest(unittest.TestCase):
 
     def test_union_counter_takes_priority_over_common_defense(self):
         search,board,buckets,groups,common,only_a,only_b=controls(counters=[(5,5)])
-        with patch.object(search,'candidates',return_value=buckets),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
+        with patch.object(search,'_tactical_points',side_effect=lambda _,key:buckets[key]),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
             self.assertEqual(search.tactical_candidates(board,1),('opp-vcf',{only_a:90.}))
 
     def test_counter_intersection_uses_union_not_only_common_points(self):
         search,board,buckets,groups,common,only_a,only_b=controls(counters=[(5,5),(6,6)])
-        with patch.object(search,'candidates',return_value=buckets),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
+        with patch.object(search,'_tactical_points',side_effect=lambda _,key:buckets[key]),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
             self.assertEqual(search.tactical_candidates(board,1),('opp-vcf',{common:100.,only_a:90.}))
 
     def test_counter_outside_union_is_not_added(self):
         search,board,buckets,groups,common,only_a,only_b=controls(counters=[(0,0)])
-        with patch.object(search,'candidates',return_value=buckets),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
+        with patch.object(search,'_tactical_points',side_effect=lambda _,key:buckets[key]),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
             self.assertEqual(search.tactical_candidates(board,1),('opp-vcf',{common:100.}))
 
     def test_double_three_uses_same_rule(self):
         search,board,buckets,groups,common,only_a,only_b=controls('d33',[(5,5)])
-        with patch.object(search,'candidates',return_value=buckets),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
+        with patch.object(search,'_tactical_points',side_effect=lambda _,key:buckets[key]),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
             self.assertEqual(search.tactical_candidates(board,1),('opp-d33',{only_a:90.}))
 
     def test_single_source_keeps_original_defenses_without_counter(self):
         search,board,buckets,groups,common,only_a,_=controls()
         buckets['w_vcf']=buckets['w_vcf'][:1]
-        with patch.object(search,'candidates',return_value=buckets),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
+        with patch.object(search,'_tactical_points',side_effect=lambda _,key:buckets[key]),patch.object(search,'_defense_candidates',side_effect=lambda b,r,c,**kw:groups[(r,c)]):
             self.assertEqual(search.tactical_candidates(board,1),('opp-vcf',{common:80.,only_a:90.}))
 
     def test_rotation_and_color_swap_keep_the_two_picture_points(self):

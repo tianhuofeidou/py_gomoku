@@ -113,7 +113,7 @@ class FourWithOuterGapTest(unittest.TestCase):
                 self.assertIn(point('H5'), points)
                 before = copy.deepcopy((board, engine.moves, engine.search.sb, engine.search.sw,
                     engine.search._direction_levels, engine.search.gear,
-                    engine.search.zero_history, engine.search.zero_active))
+                    engine.search.gear_progress, engine.search._gear_active))
                 result = engine.analyze_turn(board, defender)
                 self.assertEqual(result['part3_candidates']['reason'], 'opp-vcf')
                 # 独立规则核验：假设对手落 H5，两端下一手都实际成五。
@@ -143,7 +143,7 @@ class FourWithOuterGapTest(unittest.TestCase):
                 self.assertNotEqual(tuple(result['part4_result']['move']), point('K7'))
                 self.assertEqual((board, engine.moves, engine.search.sb, engine.search.sw,
                     engine.search._direction_levels, engine.search.gear,
-                    engine.search.zero_history, engine.search.zero_active), before)
+                    engine.search.gear_progress, engine.search._gear_active), before)
                 self.assertIsNone(engine.deep_search._root_pass)
 
 

@@ -57,6 +57,7 @@ class AndroidSession:
         _game_mod.games[self.SID] = self.game
         _game_mod.persist()
         self.engine.reset()
+        self.engine._reset_opening_orientation()
 
     def place(self, r, c, player):
         res = self.game.place(r, c, player)

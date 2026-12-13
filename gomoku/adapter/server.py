@@ -85,7 +85,14 @@ def handle(data):
     moves = normalized
     s = sessions.get(sid)
     if s is None or moves[:s.count] != s.moves:
+        old = s
         s = Session()
+        if old is not None:
+            s.engine._opening_symmetry = old.engine._opening_symmetry
+        s.engine.reset(moves)
+        for m in moves:
+            place(s.board, m['r'], m['c'], m['player'])
+        s.moves = moves[:]
         sessions[sid] = s
     for m in moves[s.count:]:
         r, c, p = m['r'], m['c'], m['player']

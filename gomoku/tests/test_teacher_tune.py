@@ -17,6 +17,7 @@ from unittest import mock
 from gomoku.core import search as S
 from gomoku.core.deep_search import DeepSearch
 from gomoku.core.utils import empty_board
+from gomoku.tools import ga_tune as G
 from gomoku.tools import teacher_tune as U, tune_params as T
 
 
@@ -44,7 +45,9 @@ def sample_games():
 class ParameterTests(unittest.TestCase):
     def test_exact_groups_and_restore_on_exception(self):
         p = T.defaults()
-        self.assertEqual([len(v) for v in T.GROUPS.values()], [24, 24, 8, 4])
+        self.assertEqual({k: len(v) for k, v in T.GROUPS.items()},
+                         {'leaf': 24, 'score': 24, 'search': 4})
+        self.assertEqual(len(p), 52)
         self.assertEqual(set(p), set(k for keys in T.GROUPS.values() for k in keys))
         before = copy.deepcopy(p)
         score_max, t0 = S.SCORE_MAX, DeepSearch.T0
@@ -60,14 +63,11 @@ class ParameterTests(unittest.TestCase):
 
     def test_projection_prevents_scale_explosion_and_invalid_order(self):
         base = T.defaults()
-        p = dict(base, my_0=.001, my_3=900000, threshold_0=-10, threshold_2=10,
-                 gear_window=9.8, near_attack_opp=1000)
+        p = dict(base, my_0=.001, my_3=900000, near_attack_opp=1000)
         p = T.project(p, base)
         T.validate(p, base)
-        self.assertEqual(p['gear_window'], 10)
         self.assertLess(p['near_attack_opp'], 0)
         self.assertGreaterEqual(p['my_0'], p['my_3'])
-        self.assertGreaterEqual(p['threshold_0'], p['threshold_2'])
         self.assertLessEqual(sum(p[k] for k in T.LEAF_KEYS), 1.2 * sum(base[k] for k in T.LEAF_KEYS) + 1e-6)
         for seed in range(20):
             for group in T.GROUPS:
@@ -75,6 +75,98 @@ class ParameterTests(unittest.TestCase):
         for invalid in (float('nan'), float('inf'), True):
             with self.assertRaises(ValueError):
                 T.project(dict(base, dt_m=invalid), base)
+
+    def test_teacher_legacy_parameter_file_keeps_values_and_fingerprint_gate(self):
+        base = T.defaults()
+        changed = T.project(dict(base, my_0=base['my_0'] * 1.1,
+                                 neighbor=base['neighbor'] * 1.1, dt_m=base['dt_m'] * 1.1), base)
+        retired = dict(gear_a1=None, gear_a2='unused', gear_b=1, gear_zero=2, gear_window=9,
+                       threshold_0=4, threshold_1=1, threshold_2=-2)
+        legacy = dict(schema=U.SCHEMA, source='current-source', t0=83,
+                      params=dict(changed, **retired), baseline=dict(base, **retired))
+        gear_enabled = S.GEAR_ENABLED
+
+        def check_injected():
+            self.assertEqual(T.defaults(), changed)
+            self.assertEqual(DeepSearch.T0, 83)
+            self.assertEqual(S.GEAR_ENABLED, gear_enabled)
+            return 0
+
+        t0 = DeepSearch.T0
+        err = io.StringIO()
+        with (mock.patch.object(U, 'source_fingerprint', return_value='current-source'),
+              mock.patch.dict(os.environ), mock.patch.object(sys, 'stderr', err),
+              mock.patch.object(sys, 'stdout', io.StringIO()),
+              mock.patch('gomoku.protocol.run', side_effect=check_injected) as run,
+              mock.patch.object(Path, 'read_text', return_value=json.dumps(legacy)) as read):
+            args = ['protocol', '--params', 'legacy.json']
+            self.assertEqual(U.main(args), 0, err.getvalue())
+            read.assert_called_once_with(encoding='utf-8')
+            for bad in (dict(legacy, source='old-source'), dict(legacy, schema=U.SCHEMA + 1),
+                        dict(legacy, params=dict(legacy['params'], gear_a11=1)),
+                        dict(legacy, baseline=dict(legacy['baseline'], threshold_3=1)),
+                        dict(legacy, params=dict(legacy['params'], dt_m=True)),
+                        dict(legacy, params=dict(legacy['params'], dt_m=1e10)),
+                        dict(legacy, params={k: v for k, v in legacy['params'].items() if k != 'dt_m'})):
+                with self.subTest(fields=bad.keys()):
+                    read.return_value = json.dumps(bad)
+                    self.assertEqual(U.main(args), 1)
+            run.assert_called_once_with()
+        self.assertIn('参数与当前源码不匹配', err.getvalue())
+        self.assertEqual(T.defaults(), base)
+        self.assertEqual((DeepSearch.T0, S.GEAR_ENABLED), (t0, gear_enabled))
+
+    def test_ga_legacy_dictionary_vector_round_trip_and_apply_restore(self):
+        self.assertEqual({k: len(v) for k, v in G.GENE_GROUPS.items()}, {'score': 24, 'deep': 5})
+        self.assertEqual(len(G.GENE_KEYS), 29)
+        self.assertEqual(set(G.RANGES), set(G.GENE_KEYS))
+        before = G._baseline()
+        score_max, gear_enabled = S.SCORE_MAX, S.GEAR_ENABLED
+        changed = dict(before, w_neighbor=23, deep_t0=27, deep_dt_m=340,
+                       deep_dt_pow=2.1, deep_dt_n=4, deep_win_score=1200)
+        legacy = dict(changed, gear_w_a1=None, gear_w_a2=3, gear_w_b=1, gear_w_zero=2,
+                      gear_zero_window=9, gear_thresholds='unused')
+        raw = json.loads(json.dumps(legacy))
+        loaded = G._fix_genome(raw)
+        self.assertEqual(loaded, changed)
+        vec = G._genome_to_vec(loaded)
+        self.assertEqual(len(vec), 29)
+        self.assertEqual(vec[24:], [27, 340, 2.1, 4, 1200])
+        self.assertEqual(G._vec_to_genome(vec), changed)
+        distinct = list(range(1, 30))
+        self.assertEqual(G._genome_to_vec(G._vec_to_genome(distinct)), distinct)
+        self.assertEqual(len(G._genome_to_vec(G.init_individual(random.Random(3)))), 29)
+        self.assertEqual(len(G.mutate(vec, random.Random(3), groups=['deep'])), 29)
+        with self.assertRaises(ValueError):
+            G._vec_to_genome(vec[:24] + [0] * 8 + vec[24:])
+        for bad in (dict(raw, gear_w_aa1=1), dict(raw, deep_t00=23),
+                    dict(raw, neighbor_w=dict(raw['neighbor_w'], atack=[1, -1]))):
+            with self.assertRaises(ValueError):
+                G._fix_genome(bad)
+        missing_deep = {k: v for k, v in raw.items() if k != 'deep_t0'}
+        self.assertEqual(G._fix_genome(missing_deep), dict(changed, deep_t0=G.BASELINE['deep_t0']))
+        try:
+            G.apply_params(raw)
+            self.assertEqual(G._baseline(), changed)
+            self.assertEqual(S.SCORE_MAX, max(S.TYPE_SCORE.values()) + 23 + S.DUAL_BONUS)
+            self.assertEqual(S.GEAR_ENABLED, gear_enabled)
+        finally:
+            G.apply_params(before)
+            S.SCORE_MAX = score_max
+        self.assertEqual(G._baseline(), before)
+        self.assertEqual((S.SCORE_MAX, S.GEAR_ENABLED), (score_max, gear_enabled))
+
+    def test_ga_checkpoint_drops_only_retired_group(self):
+        notice = io.StringIO()
+        with mock.patch.object(sys, 'stdout', notice):
+            self.assertEqual(G._resume_groups('score, gear, deep', None), ['score', 'deep'])
+            self.assertEqual(G._resume_groups('gear,deep', None), ['deep'])
+            with self.assertRaisesRegex(ValueError, 'only selected retired group gear'):
+                G._resume_groups('gear', None)
+            self.assertEqual(G._resume_groups('gear', ['score']), ['score'])
+            with self.assertRaisesRegex(ValueError, 'unknown groups'):
+                G._resume_groups('gear,depe', None)
+        self.assertIn('ignoring retired group gear', notice.getvalue())
 
     def test_expression_shared_branches_and_normalized_weights(self):
         feature = tuple([1] + [0] * 23 + [1.0])

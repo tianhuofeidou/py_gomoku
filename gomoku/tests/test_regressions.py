@@ -13,7 +13,7 @@ from unittest.mock import patch
 from gomoku import game, memory, service
 from gomoku.adapter import server, ai_move
 from gomoku.core.engine import Engine
-from gomoku.core.search import DEFAULT_GEAR, GEAR_ZERO_WINDOW
+from gomoku.core.search import DEFAULT_GEAR
 from gomoku.core.deep_search import DeepSearch
 from gomoku.core.utils import BLACK, WHITE, empty_board
 from gomoku.session import PlaySession
@@ -86,13 +86,13 @@ class RegressionTest(unittest.TestCase):
 
         with patch.object(e.search, '_dual_score', return_value=0.0), \
                 patch.object(e.search, '_candidate_score', side_effect=spy):
-            e.search._fallback(board, player=BLACK)
+            e.search._fallback_by_count(board, 3, 2, player=BLACK)
         self.assertEqual(set(calls), {(BLACK, 'attack'), (WHITE, 'defend')})
 
         calls.clear()
         with patch.object(e.search, '_dual_score', return_value=0.0), \
                 patch.object(e.search, '_candidate_score', side_effect=spy):
-            e.search._fallback(board, player=WHITE)
+            e.search._fallback_by_count(board, 3, 2, player=WHITE)
         self.assertEqual(set(calls), {(WHITE, 'attack'), (BLACK, 'defend')})
 
     def test_defense_candidates_include_threat_adjacent_gaps(self):
@@ -120,11 +120,13 @@ class RegressionTest(unittest.TestCase):
                                                         for c in range(15) if (r, c) != (2, 4)], 29)):
             p = 1 + i % 2
             board[r][c] = p
-            before = copy.deepcopy((e.search.sb, e.search.sw))
+            before = copy.deepcopy((e.search.sb, e.search.sw,
+                                    e.search._proximity_tables))
             journal = {}
             e.search.on_move(board, r, c, p, journal=journal, record_history=False)
             e.search.restore(journal)
-            self.assertEqual((e.search.sb, e.search.sw), before)
+            self.assertEqual((e.search.sb, e.search.sw,
+                              e.search._proximity_tables), before)
             e.on_move(board, r, c, p)
 
     def test_memory_bonus_respects_all_symmetries(self):
@@ -172,10 +174,10 @@ class RegressionTest(unittest.TestCase):
         one.place(7, 7, BLACK)
         one.place(6, 6, WHITE)
         one.engine.search.gear[BLACK] = 1
-        one.engine.search.zero_active[BLACK] = True
+        one.engine.search.gear_progress[BLACK] = 91
         one.undo('last')
         self.assertEqual(one.engine.moves, [(7, 7, BLACK)])
-        self.assertFalse(one.engine.search.zero_active[BLACK])
+        self.assertEqual(one.engine.search.gear_progress[BLACK], 0)
         self.assertEqual(one.engine.search.gear[BLACK], DEFAULT_GEAR)
         one.reset()
         self.assertEqual(one.engine.moves, [])
@@ -207,14 +209,11 @@ class RegressionTest(unittest.TestCase):
         self.assertEqual(session.game.moves, [])
         self.assertEqual(session.engine.moves, [])
 
-    def test_zero_history_expires_by_ply(self):
-        board, e = self.board_engine([])
-        e.search.sb[0][0] = 0
-        e.search._record_zero_event(board, BLACK)
-        e.search.sb[0][0] = 17
-        for _ in range(GEAR_ZERO_WINDOW):
-            e.search._record_zero_event(board, BLACK)
-        self.assertEqual(e.search._zero_momentum(BLACK), 0)
+    def test_real_moves_only_keep_current_gear_state(self):
+        board, e = self.board_engine([(7, 7, BLACK), (6, 6, WHITE)])
+        self.assertEqual(e.search._gear_context(), (3, 3, 0, 0))
+        self.assertNotIn('zero_history', vars(e.search))
+        self.assertNotIn('zero_active', vars(e.search))
 
     def test_compute_move_honors_black(self):
         board, e = self.board_engine([(7, c, BLACK) for c in range(4, 8)] + [(7, 3, WHITE)])

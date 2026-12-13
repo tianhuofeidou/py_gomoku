@@ -1,7 +1,7 @@
 """普通候选D：原生初选、单轴潜力扫描和最多四点的合榜精筛。
 
 潜力是假设同方再落一子的结构特征，不代表对手没有应手或真实杀棋。
-只在局部棋盘副本落子；Search状态表、方向缓存和档位均只读。
+只在局部棋盘副本落子；Search状态表、普通位图、方向缓存和档位均只读。
 """
 from .utils import SIZE, EMPTY, BLACK, DIRECTIONS
 
@@ -19,30 +19,34 @@ def _axis(r, c, rr, cc):
     raise ValueError('潜力续点必须与候选位于同一轴线')
 
 
-def _potential_strength(search, board, r, c, player, threat_points):
+def _potential_strength(search, board, r, c, player, threat_points, local=None):
     """沿受影响轴重扫续点，其余三轴读取现有缓存，只计新生威胁。"""
-    local = [row[:] for row in board]
+    if local is None:
+        local = [row[:] for row in board]
     if local[r][c] != EMPTY:
         raise ValueError('普通候选必须为空点')
     local[r][c] = player
     table = search.sb if player == BLACK else search.sw
     cache = search._direction_levels[player]
     strength = 0
-    for rr, cc in sorted(search.scope._segment_scope(local, r, c, player)):
-        if local[rr][cc] != EMPTY or table[rr][cc] in threat_points:
-            continue
-        axis = _axis(r, c, rr, cc)
-        levels = list(cache[rr * SIZE + cc])
-        local[rr][cc] = player
-        try:
-            levels[axis] = search._direction_level(
-                local, rr, cc, player, *DIRECTIONS[axis])
-            after = search._classify_levels(levels)
-        finally:
-            local[rr][cc] = EMPTY
-        if after in threat_points:
-            strength = max(strength, threat_points[after])
-    return strength
+    try:
+        for rr, cc in sorted(search.scope._segment_scope(local, r, c, player)):
+            if local[rr][cc] != EMPTY or table[rr][cc] in threat_points:
+                continue
+            axis = _axis(r, c, rr, cc)
+            levels = list(cache[rr * SIZE + cc])
+            local[rr][cc] = player
+            try:
+                levels[axis] = search._direction_level(
+                    local, rr, cc, player, *DIRECTIONS[axis])
+                after = search._classify_levels(levels)
+            finally:
+                local[rr][cc] = EMPTY
+            if after in threat_points:
+                strength = max(strength, threat_points[after])
+        return strength
+    finally:
+        local[r][c] = EMPTY
 
 
 def _freeze(value):
@@ -99,27 +103,37 @@ def select_candidates(search, board, player):
 
     quota = policy.ORDINARY_GEAR_PROFILE[search._ordinary_gear(player)]
     ordered = {}
+    grades = {}
     for side, mode in ((player, 'attack'), (3 - player, 'defend')):
         table = search.sb if side == BLACK else search.sw
         points = []
-        for r in range(SIZE):
-            for c in range(SIZE):
-                if (board[r][c] != EMPTY
-                        or policy.SUBCLASS_PARENT[table[r][c]] not in (policy.THREAT, policy.POTEN)):
-                    continue
-                actual_mode = 'dual' if search._dual_score(board, r, c) > 0 else mode
-                points.append((r, c, search._candidate_score(board, r, c, side, actual_mode)))
+        for r, c in search._ordinary_points(board, side):
+            # 位图只看原始子类，四三必须通过当下盘面的反四判断才可降入普通池。
+            subtype = search._decision_subclass(board, r, c, side, table[r][c])
+            if policy.SUBCLASS_PARENT[subtype] not in (policy.THREAT, policy.POTEN):
+                continue
+            grades[side, r, c] = subtype
+            dual = search._dual_score(board, r, c)
+            actual_mode = 'dual' if dual > 0 else mode
+            # 末尾可选参数保留旧五参数调用兼容；零子类/零dual分同样传递。
+            points.append((r, c, search._candidate_score(
+                board, r, c, side, actual_mode, subtype, dual)))
         points.sort(key=lambda point: point[2], reverse=True)
         ordered[side] = points
 
     # 原生五档名单额外入池，避免每侧前八的预筛丢掉原生去重后的代表。
-    original = search._fallback_by_count(board, *quota, player, True)
-    pool = {point[:2] for point in original}
-    for points in ordered.values():
-        pool.update(point[:2] for point in points[:policy.ORDINARY_POOL_SIDE])
     bases = {side: {(r, c): score for r, c, score in points}
              for side, points in ordered.items()}
     symmetries = search._board_symmetries(board)
+    # 只在本次调用共享同点同色的签名；原生名单与精筛各自判重、选点。
+    dedup_cache = {}
+    original = search._fallback_by_count(
+        board, *quota, player, True, prescored=bases, symmetries=symmetries,
+        dedup_cache=dedup_cache)
+    pool = {point[:2] for point in original}
+    for points in ordered.values():
+        pool.update(point[:2] for point in points[:policy.ORDINARY_POOL_SIDE])
+    local = [row[:] for row in board]
     rows = []
     for r, c in sorted(pool):
         row = dict(r=r, c=c, a=None, d=None, ascore=None, dscore=None,
@@ -127,8 +141,7 @@ def select_candidates(search, board, player):
         for role, side in (('a', player), ('d', 3 - player)):
             if (r, c) not in bases[side]:
                 continue
-            table = search.sb if side == BLACK else search.sw
-            subtype = table[r][c]
+            subtype = grades[side, r, c]
             multiplier = (policy.ORDINARY_A1_MULT if subtype in (5, 6, 7, 8)
                           else policy.ORDINARY_A2_MULT if subtype in (9, 10, 11, 12)
                           else 1.0)
@@ -136,10 +149,11 @@ def select_candidates(search, board, player):
             base += ((multiplier - 1.0) * policy.TYPE_SCORE.get(subtype, 0.0)
                      / policy.SCORE_MAX * 100.0)
             strength = _potential_strength(search, board, r, c, side,
-                                           policy.GEAR_THREAT_POINTS)
+                                           policy.GEAR_THREAT_POINTS, local)
             bonus = policy.ORDINARY_POTENTIAL_WEIGHT * strength / 100.0
             row[role] = base
             row[role + 'score'] = min(100.0, base + bonus / policy.SCORE_MAX * 100.0)
-            row['sig_' + role] = search._dedup_sig(board, symmetries, r, c, side)
+            row['sig_' + role] = search._cached_dedup_sig(
+                board, symmetries, r, c, side, dedup_cache)
         rows.append(row)
     return _choose(rows, quota)

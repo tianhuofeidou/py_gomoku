@@ -13,18 +13,21 @@
   - 对局结束立即可见；胜负自动写入全局记忆（totals/lossByType/badLines/goodLines）
 """
 import os
+from pathlib import Path
 import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import filedialog, ttk
 
 from gomoku.game import Game, SIZE, EMPTY, BLACK, WHITE, COLUMNS
 from gomoku import service, memory
 from gomoku.session import PlaySession
+from gomoku.tools.external_opponent import ExternalOpponent, discover_opponents
 
 MODE_LABEL = {'ai': '人机', 'pvp': '人人', 'vs': '机机'}
 APP_TITLE = '棋逢小鲸 v1.15.0'
+BUILTIN_OPPONENT = '棋逢小鲸（旗舰）'
 
 
 def _resource_path(relative_path):
@@ -61,6 +64,11 @@ class GomokuApp:
         self.last_move = None
         self.analysis_hints = []
         self.ai_thinking = False
+        self._opponent = None
+        self._opponent_failed = False
+        app_file = sys.executable if getattr(sys, 'frozen', False) else __file__
+        self._opponents = discover_opponents(Path(app_file).parent)
+        self.root.protocol('WM_DELETE_WINDOW', self._close)
         self._build_ui()
         self._new_game(mode='ai', human_player=BLACK)
 
@@ -96,18 +104,28 @@ class GomokuApp:
         ttk.Button(record_buttons, text='棋谱复盘', command=self._open_replay).pack(
             side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
-        # 界面沿用核心旗舰默认，不在入口另设温度或过期耗时承诺。
-        ttk.Label(panel, text='AI：旗舰').grid(row=17, column=0, sticky='w', pady=(10, 2))
-        ttk.Separator(panel, orient='horizontal').grid(row=18, column=0, sticky='ew', pady=(8, 5))
+        ttk.Label(panel, text='对手引擎（新对局生效）').grid(row=17, column=0, sticky='w', pady=(10, 2))
+        opponent_controls = ttk.Frame(panel)
+        opponent_controls.grid(row=18, column=0, sticky='ew')
+        self.opponent_var = tk.StringVar(value=BUILTIN_OPPONENT)
+        self.opponent_box = ttk.Combobox(opponent_controls, textvariable=self.opponent_var,
+                                         values=(BUILTIN_OPPONENT, *self._opponents),
+                                         width=18, state='readonly')
+        self.opponent_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.opponent_browse = ttk.Button(opponent_controls, text='浏览', width=5,
+                                         command=self._browse_opponent)
+        self.opponent_browse.pack(side=tk.LEFT, padx=(4, 0))
+        self.retry_opponent = ttk.Button(panel, text='重试对手落子', command=self._retry_opponent)
+        ttk.Separator(panel, orient='horizontal').grid(row=20, column=0, sticky='ew', pady=(8, 5))
         self.leaf_eval_var = tk.StringVar(value='叶子评估：尚未触发')
         self.decision_eval_var = tk.StringVar(value='决策选点：纯算法')
         ttk.Label(panel, textvariable=self.leaf_eval_var, justify=tk.LEFT,
-                  wraplength=210).grid(row=19, column=0, sticky='w')
+                  wraplength=210).grid(row=21, column=0, sticky='w')
         ttk.Label(panel, textvariable=self.decision_eval_var, justify=tk.LEFT,
-                  wraplength=210).grid(row=20, column=0, sticky='w')
+                  wraplength=210).grid(row=22, column=0, sticky='w')
 
         self.turn_label = ttk.Label(panel, text='', justify=tk.LEFT, wraplength=210)
-        self.turn_label.grid(row=21, column=0, sticky='w', pady=8)
+        self.turn_label.grid(row=23, column=0, sticky='w', pady=8)
 
         # 宽度按最长候选行预留，保证“序号 + 坐标 + 分数 + 选中/必胜标记”单行显示。
         self.info = tk.Text(self.root, width=50, height=26, state=tk.DISABLED)
@@ -263,12 +281,49 @@ class GomokuApp:
     def _after_move(self, ai_followup):
         game = self.session.game
         if game.winner is not None:
+            if self._opponent is not None:
+                self._opponent.disconnect(force=True)
             self._log(self._end_text())
             self._refresh()
             return
         if ai_followup and game.mode == 'ai' and game.current_player() == game.ai_player():
-            self._run_ai(lambda: self._ai_calc(game.ai_player()))
+            self._start_opponent_turn()
         self._refresh()
+
+    def _start_opponent_turn(self):
+        game = self.session.game
+        player = game.ai_player()
+        opponent = self._opponent
+        if opponent is None:
+            self._run_ai(lambda: self._ai_calc(player))
+            return
+        moves = tuple(game.moves)
+        self._opponent_failed = False
+        self.retry_opponent.grid_remove()
+
+        def apply(result):
+            row, col, elapsed = result
+            placed = self.session.place(row, col, player)
+            if not placed['ok']:
+                raise RuntimeError('对手落子无效：' + placed['error'])
+            self.analysis_hints = []
+            self.last_move = (row, col)
+            self.leaf_eval_var.set('叶子评估：外部引擎未提供')
+            self.decision_eval_var.set('决策选点：' + opponent.name)
+            self._log('【%s】%s 思考 %.1fs → 落子 %s%d' % (
+                '黑' if player == BLACK else '白', opponent.name, elapsed, COLUMNS[col], row + 1))
+            self._after_move(ai_followup=False)
+
+        def on_error():
+            opponent.disconnect(force=True)
+            self._opponent_failed = True
+
+        self._run_ai(lambda: opponent.request_move(moves, player), apply=apply, on_error=on_error,
+                     progress='🤔 对手思考中')
+
+    def _retry_opponent(self):
+        if self._opponent_failed and not self.ai_thinking:
+            self._start_opponent_turn()
 
     def _ai_calc(self, player):
         """AI 计算（在子线程执行，纯计算不碰 tkinter）。
@@ -296,7 +351,7 @@ class GomokuApp:
         if not out:
             return None
         move, ranked, net_used = out
-        leaf_status = self.session.engine.deep_search.leaf_eval_status()
+        leaf_status = self.session.analysis_leaf_status
         return player, move, ranked, net_used, leaf_status, time.perf_counter() - t0
 
     @staticmethod
@@ -345,7 +400,8 @@ class GomokuApp:
             leaf_text = '纯算法（%d 个叶子）' % total
             leaf_tag = ' [纯算法 %d]' % total
         self.leaf_eval_var.set('叶子评估：' + leaf_text)
-        self.decision_eval_var.set('辅助决策：' + self._decision_source_text())
+        self.decision_eval_var.set('辅助决策：' +
+                                   service.decision_source_label(self.session.analysis_opening_source))
         if move is None:
             self._log('【%s】AI辅助分析 %.1fs · 没有合法候选%s' % (who, dt, leaf_tag))
             return
@@ -372,7 +428,7 @@ class GomokuApp:
         elif ranked and all(x.get('state') == -1 for x in ranked):
             self._log_tagged('⚠ 本次搜索中全部候选均必败，按候选分选择兜底', 'state_lose')
 
-    def _run_ai(self, fn, apply=None, progress='🤔 思考中'):
+    def _run_ai(self, fn, apply=None, progress='🤔 思考中', on_error=None):
         """后台线程跑 AI 计算或辅助分析（fn 为纯计算），主线程保持响应不冻结；
         完成后回到主线程画盘收尾。思考期间点棋/按钮被 ai_thinking 保护拦下；
         状态栏实时显示已思考秒数（0.1s 刷新），完成后日志记录总耗时。"""
@@ -393,17 +449,26 @@ class GomokuApp:
             except Exception as e:
                 box['err'] = e
 
+        def failed(error):
+            self.ai_thinking = False
+            if on_error is not None:
+                on_error()
+            self._log('AI 计算失败：' + str(error))
+            self._refresh()
+
         def poll():
             if 'err' in box:
-                self.ai_thinking = False
-                self._log('AI 计算失败：' + str(box['err']))
-                self._refresh()
+                failed(box['err'])
                 return
             if 'ok' in box:
                 self.ai_thinking = False
                 calc = box['ok']
                 if calc:
-                    apply(calc)
+                    try:
+                        apply(calc)
+                    except Exception as error:
+                        failed(error)
+                        return
                 self._refresh()
                 return
             # 实时刷新思考秒数（不创建新线程，仅更新 label）
@@ -414,6 +479,26 @@ class GomokuApp:
         self.root.after(50, poll)
 
     # ---------- 控制 ----------
+    def _browse_opponent(self):
+        filename = filedialog.askopenfilename(parent=self.root, title='选择 Gomocup 对手引擎',
+                                              filetypes=[('引擎程序', '*.exe')])
+        if not filename:
+            return
+        path = Path(filename).resolve()
+        name = next((label for label, file in self._opponents.items() if file == path), None)
+        if name is None:
+            name = f'{path.parent.name} · {path.stem}'
+            if name in self._opponents:
+                name = str(path)
+            self._opponents[name] = path
+            self.opponent_box['values'] = (BUILTIN_OPPONENT, *self._opponents)
+        self.opponent_var.set(name)
+
+    def _close(self):
+        if self._opponent is not None:
+            self._opponent.close(force=True)
+        self.root.destroy()
+
     def _human_color(self, human_player=None):
         """解析人类执子：接受字符串 'black'/'white' 或整数 BLACK/WHITE；
         不传时尊重界面单选（hcolor_var）。
@@ -430,16 +515,22 @@ class GomokuApp:
             return
         hp = self._human_color(human_player)
         mode = mode or self.mode_var.get()
-        self.session.reset(mode=mode, human_player=hp)
+        if self._opponent is not None:
+            self._opponent.close(force=True)
+        name = self.opponent_var.get()
+        path = self._opponents.get(name) if mode == 'ai' else None
+        self._opponent = ExternalOpponent(name, path) if path else None
+        self._opponent_failed = False
+        self.session.reset(mode=mode, human_player=hp, external_engine=name if path else None)
         self.last_move = None
         self.analysis_hints = []
         self.leaf_eval_var.set('叶子评估：尚未触发')
-        self.decision_eval_var.set('决策选点：纯算法')
+        self.decision_eval_var.set('决策选点：' + (name if path else '纯算法'))
         self._log('新对局 · %s · 人类执%s%s' % (MODE_LABEL[mode], '黑' if hp == BLACK else '白',
                                               '' if mode != 'ai' else '，AI=' + ('白' if hp == BLACK else '黑')))
         game = self.session.game
         if game.mode == 'ai' and game.current_player() == game.ai_player():
-            self._run_ai(lambda: self._ai_calc(game.ai_player()))
+            self._start_opponent_turn()
         self._refresh()
 
     def _new_game_btn(self):
@@ -453,6 +544,10 @@ class GomokuApp:
             self.session.undo('last')
         else:
             self.session.undo('human')
+        if self._opponent is not None:
+            self._opponent.disconnect(force=True)
+            if game.is_human_turn():
+                self._opponent_failed = False
         self.analysis_hints = []
         self.last_move = (game.moves[-1]['r'], game.moves[-1]['c']) if game.moves else None
         self._log('悔棋')
@@ -466,8 +561,7 @@ class GomokuApp:
             return
         game.exec('resign', 'human')
         self.analysis_hints = []
-        self._log(self._end_text())
-        self._refresh()
+        self._after_move(ai_followup=False)
 
     def _draw(self):
         if self.ai_thinking:
@@ -477,8 +571,7 @@ class GomokuApp:
             return
         game.exec('draw', 'human')
         self.analysis_hints = []
-        self._log(self._end_text())
-        self._refresh()
+        self._after_move(ai_followup=False)
 
     def _on_mode_change(self):
         hp = BLACK if self.hcolor_var.get() == 'black' else WHITE
@@ -522,6 +615,13 @@ class GomokuApp:
         can_assist = g.mode == 'pvp' or (g.mode == 'ai' and g.is_human_turn())
         self.assist_button['state'] = (tk.NORMAL if can_assist and not self.ai_thinking
                                        and g.winner is None else tk.DISABLED)
+        opponent_selectable = g.mode == 'ai' and not self.ai_thinking
+        self.opponent_box['state'] = 'readonly' if opponent_selectable else tk.DISABLED
+        self.opponent_browse['state'] = tk.NORMAL if opponent_selectable else tk.DISABLED
+        if self._opponent_failed and g.winner is None and not g.is_human_turn():
+            self.retry_opponent.grid(row=19, column=0, sticky='ew', pady=(2, 0))
+        else:
+            self.retry_opponent.grid_remove()
         if g.winner is not None:
             self.turn_label['text'] = self._end_text() + '（点「新对局」重来）'
         elif g.mode == 'ai':

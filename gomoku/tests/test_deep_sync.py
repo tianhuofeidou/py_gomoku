@@ -2,7 +2,7 @@
 """深推状态表同步测试：
 1. on_move(journal) 能记录修改并在 restore 后完全恢复。
 2. deep_search 模拟推演后，sb/sw 与调用前完全一致（回滚正确）。
-3. 深推模拟时不会污染历史 0 级/档位状态。
+3. 深推模拟时不会污染五档积分和活跃威胁。
 """
 import unittest
 from unittest.mock import patch
@@ -46,8 +46,8 @@ class DeepSyncTest(unittest.TestCase):
             place(b, r, c, p)
             e.on_move(b, r, c, p)
         sb0, sw0 = snapshot(e.search)
-        gear0 = e.search.gear
-        hist0 = {k: list(v) for k, v in e.search.zero_history.items()}
+        gear0 = e.search.gear.copy()
+        progress0 = (e.search.gear_progress.copy(), e.search._gear_active.copy())
 
         # 随便给几个候选点，跑一次深推
         cands = [(5, 6), (6, 5), (7, 6), (6, 7), (5, 7)]
@@ -57,7 +57,7 @@ class DeepSyncTest(unittest.TestCase):
         self.assertEqual(sb0, sb1)
         self.assertEqual(sw0, sw1)
         self.assertEqual(e.search.gear, gear0)
-        self.assertEqual({k: list(v) for k, v in e.search.zero_history.items()}, hist0)
+        self.assertEqual((e.search.gear_progress.copy(), e.search._gear_active.copy()), progress0)
 
     def test_deep_search_sees_simulated_threat(self):
         """核心：深推模拟黑落子后，状态表应能看到新形成的 0 级杀棋。"""

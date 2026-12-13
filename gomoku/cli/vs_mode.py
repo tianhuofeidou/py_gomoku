@@ -43,7 +43,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--black-params', default=None, help='黑方参数 JSON（ga_tune 输出格式）')
     ap.add_argument('--white-params', default=None, help='白方参数 JSON（ga_tune 输出格式）')
-    ap.add_argument('--t0', type=float, default=None, help='同时覆盖冷启动/续温；不传且无参数文件时保留正式160/120配置')
+    ap.add_argument('--t0', type=float, default=None, help='覆盖开局和中途冷温；默认160/120，续温独立')
     ap.add_argument('--max-moves', type=int, default=60, help='最大步数')
     ap.add_argument('--no-dynamic', action='store_true', help='禁用动态攻防配比（双方固定 3攻2防）')
     ap.add_argument('--quiet', action='store_true', help='不逐手打印棋盘')

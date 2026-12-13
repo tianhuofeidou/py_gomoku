@@ -14,7 +14,7 @@ from gomoku.tests import test_cold_result_reuse as cold_fixture
 def snapshot(engine, board):
     s = engine.search
     return copy.deepcopy((board, engine.moves, s.sb, s.sw, s._direction_levels,
-                          s.zero_history, s.zero_active, s.gear))
+                          s.gear_progress, s._gear_active, s.gear))
 
 
 class TacticalBudgetTest(unittest.TestCase):
@@ -183,8 +183,9 @@ class TacticalBudgetTest(unittest.TestCase):
                 board = empty_board()
                 before = snapshot(engine, board)
 
-                def value(b, next_turn):
+                def value(b, next_turn, **kwargs):
                     self.assertEqual(next_turn, 3-turn)
+                    self.assertEqual(kwargs, {'turn': next_turn})
                     return -200. if b[7][7] == turn else 100.
 
                 with patch.object(d, '_tactical_result', return_value=(

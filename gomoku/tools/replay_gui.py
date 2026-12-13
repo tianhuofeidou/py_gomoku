@@ -106,7 +106,17 @@ def read_records(path):
         elif isinstance(data.get('game'), dict):
             rows = [data['game']]
         else:
-            return [], []
+            # games.json 按 sid 保存会话，历史中的每份棋谱独立复盘。
+            rows = []
+            for sid, session in data.items():
+                if not isinstance(session, dict) or not isinstance(session.get('history'), list):
+                    continue
+                for index, entry in enumerate(session['history'], 1):
+                    if isinstance(entry, dict):
+                        human = entry.get('humanPlayer')
+                        color = 'black' if human == BLACK else 'white' if human == WHITE else ''
+                        rows.append({**entry, 'id': '%s#%d' % (sid, index),
+                                     'opponent': entry.get('engine') or '', 'our_color': color})
     else:
         return [], []
     meta = {}
@@ -130,8 +140,8 @@ def read_records(path):
                 winner = row.get('winner')
                 if winner == 'draw' or type(winner) is int and winner == 0:
                     result = 'draw'
-                elif color and winner in ('B', 'W'):
-                    result = 'win' if (winner == 'B') == (color == 'black') else 'loss'
+                elif color and winner in ('B', 'W', BLACK, WHITE):
+                    result = 'win' if (winner in ('B', BLACK)) == (color == 'black') else 'loss'
                 else:
                     result = ''
             identity = str(row.get('id') or meta.get('game_id') or '%s#%d' % (path.name, i + 1))

@@ -74,7 +74,7 @@ class FiveWithOuterGapTest(unittest.TestCase):
             search.rebuild_all(board)
             before_board = copy.deepcopy(board)
             before = copy.deepcopy((search.sb, search.sw, search._direction_levels,
-                                    search.gear, search.zero_history, search.zero_active))
+                                    search.gear, search.gear_progress, search._gear_active))
             journals = []
             try:
                 for label, color in (('F3', player), ('E3', 3 - player), ('E2', player)):
@@ -94,7 +94,7 @@ class FiveWithOuterGapTest(unittest.TestCase):
                     board[r][c] = 0
             self.assertEqual(board, before_board)
             self.assertEqual((search.sb, search.sw, search._direction_levels,
-                              search.gear, search.zero_history, search.zero_active), before)
+                              search.gear, search.gear_progress, search._gear_active), before)
 
     def test_f3_is_hard_loss_in_actual_search(self):
         """F3已被真实候选剔除；强制搜索仍须回传硬败并完整恢复状态。"""
@@ -106,7 +106,7 @@ class FiveWithOuterGapTest(unittest.TestCase):
                 deep = DeepSearch(search)
                 deep.T0 = 160.0
                 before = copy.deepcopy((board, search.sb, search.sw, search._direction_levels,
-                                        search.gear, search.zero_history, search.zero_active))
+                                        search.gear, search.gear_progress, search._gear_active))
                 reason, points = search.tactical_candidates(board, player)
                 self.assertEqual(reason, 'opp-vcf')
                 # F3现已在候选阶段作为无效防点剔除；仍强制搜索它验证硬败事实。
@@ -117,7 +117,7 @@ class FiveWithOuterGapTest(unittest.TestCase):
                 self.assertEqual(f3['state_name'], '必败')
                 self.assertEqual(f3['forced'], -1)
                 self.assertEqual((board, search.sb, search.sw, search._direction_levels,
-                                  search.gear, search.zero_history, search.zero_active), before)
+                                  search.gear, search.gear_progress, search._gear_active), before)
                 self.assertIsNone(deep._root_pass)
 
 

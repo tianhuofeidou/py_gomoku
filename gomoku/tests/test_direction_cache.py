@@ -14,13 +14,8 @@ from gomoku.core.utils import BLACK, WHITE, EMPTY, SIZE, DIRECTIONS, empty_board
 class FullDirectionSearch(Search):
     """优化前的更新方式：棋段区内每点、每方完整扫描四方向，不读方向缓存。"""
 
-    def on_move(self, board, r, c, player, journal=None, record_history=True):
-        if journal is not None:
-            journal.setdefault((id(self), -1, -1),
-                               (self.gear.copy(), self.gear_progress.copy(), self._gear_active.copy()))
-        self._write_state(self.sb, r, c, 17, journal)
-        self._write_state(self.sw, r, c, 17, journal)
-        region = self.scope._both_segment_scope(board, r, c)
+    def _update(self, board, region, move_r, move_c, journal=None):
+        # 独立重算全部方向，其余派生状态与正式路径采用相同的写入和回滚规则。
         for side, state in ((BLACK, self.sb), (WHITE, self.sw)):
             for rr, cc in region:
                 if board[rr][cc] == EMPTY:
@@ -28,16 +23,12 @@ class FullDirectionSearch(Search):
                         self._write_state(self._direction_levels[side], rr * SIZE + cc, axis,
                                           self._direction_level(board, rr, cc, side, dr, dc), journal)
                 value = self._eval(board, rr, cc, side) if board[rr][cc] == EMPTY else 17
-                self._write_state(state, rr, cc, value, journal)
-        self._record_gear_threats(board, player)
-        if record_history:
-            self._record_zero_event(board, BLACK)
-            self._record_zero_event(board, WHITE)
+                self._write_tactical_state(state, side, rr, cc, value, journal)
 
 
 def snapshot(search, board):
     return copy.deepcopy((board, search.sb, search.sw, search._direction_levels,
-                          search.gear, search.zero_history, search.zero_active))
+                          search.gear, search.gear_progress, search._gear_active))
 
 
 def play(search, board, moves):
@@ -76,8 +67,8 @@ class DirectionCacheTest(unittest.TestCase):
                 reference.on_move(board, r, c, player)
                 self.assertEqual(search.sb, reference.sb)
                 self.assertEqual(search.sw, reference.sw)
-                self.assertEqual(search.zero_history, reference.zero_history)
-                self.assertEqual(search.zero_active, reference.zero_active)
+                self.assertEqual(search.gear_progress, reference.gear_progress)
+                self.assertEqual(search._gear_active, reference._gear_active)
                 if turn % 10 == 0:
                     self.assert_full_rebuild_matches(search, board)
 
@@ -154,7 +145,7 @@ class DirectionCacheTest(unittest.TestCase):
                 point[:] = [0] * len(DIRECTIONS)
         search.rebuild_all(board)
         self.assert_full_rebuild_matches(search, board)
-        self.assertFalse(any(search.zero_history.values()))
+        self.assertFalse(any(search.gear_progress.values()))
         play(search, board, [(6, 8, BLACK)])
         self.assert_full_rebuild_matches(search, board)
 
@@ -194,8 +185,8 @@ class DirectionCacheTest(unittest.TestCase):
                     before = snapshot(search, board)
                     reason, points = search.tactical_candidates(board, player)
                     if not reason:
-                        points = {(r, c): w for r, c, w in search._fallback(
-                            board, player=player, with_score=True)}
+                        points = {(r, c): w for r, c, w in search._fallback_by_count(
+                            board, 3, 2, player=player, with_score=True)}
                     deep = DeepSearch(search)
                     deep.T0 = 40
                     outputs.append((deep.rank_candidates(board, points, player),

@@ -200,6 +200,101 @@ class SearchCacheTest(unittest.TestCase):
         finally:
             deep._reuse_active = False
 
+    def test_leaf_value_cache_uses_only_scoring_dependencies(self):
+        engine, board = build()
+        deep = engine.deep_search
+        deep._begin_search_cache(board, False)
+        calls = []
+
+        def score(_board, _branch, status, player, contexts):
+            calls.append((status, player, contexts))
+            return float(len(calls))
+
+        deep._leaf_score_impl = score
+        deep._leaf_turn = BLACK
+        deep.search._advance_gear_progress(BLACK, 10)
+        try:
+            first = deep._leaf_score(board, [], 'stale', BLACK, [{'tactical_count': 1}])
+            deep.search._advance_gear_progress(BLACK, 20)
+            reused = deep._leaf_score(board, [], 'stale', BLACK,
+                                      [{'tactical_count': 99, 'extension_state': (7, 3, 0)}])
+            self.assertEqual(first, reused)
+            self.assertEqual(len(calls), 1, '普通叶子应跨历史和战术路径复用')
+
+            # 实际下一手方和评分方均属于静态分依赖，不能串用。
+            deep._leaf_turn = WHITE
+            deep._leaf_score(board, [], 'stale', BLACK)
+            deep._leaf_turn = BLACK
+            deep._leaf_score(board, [], 'stale', WHITE)
+            self.assertEqual(len(calls), 3)
+
+            # 终局只依赖状态、评分方；不因历史或下一手方改变。
+            deep._leaf_turn = BLACK
+            win = deep._leaf_score(board, [], 'win', BLACK)
+            deep._leaf_turn = WHITE
+            self.assertEqual(deep._leaf_score(board, [], 'win', BLACK), win)
+            self.assertNotEqual(deep._leaf_score(board, [], 'lose', BLACK), win)
+            self.assertNotEqual(deep._leaf_score(board, [], 'win', WHITE), win)
+
+            # 延伸值只按黑白新增威胁差复用；总手数与相同差值不影响结果。
+            a = [{'extension_state': (3, 8, 5)}]
+            b = [{'extension_state': (27, 10, 7)}]
+            c = [{'extension_state': (3, 8, 4)}]
+            ea = deep._leaf_score(board, [], 'tactical_extension', BLACK, a)
+            self.assertEqual(deep._leaf_score(board, [], 'tactical_extension', BLACK, b), ea)
+            self.assertNotEqual(deep._leaf_score(board, [], 'tactical_extension', BLACK, c), ea)
+
+            # 战术预算维持历史、计数、威胁态等既有隔离条件。
+            before = len(calls)
+            deep._leaf_score(board, [], 'tactical_budget:1', BLACK, a)
+            deep._leaf_score(board, [], 'tactical_budget:1', BLACK, b)
+            self.assertEqual(len(calls), before + 2)
+        finally:
+            deep._reuse_active = False
+            deep._root_pass = None
+            deep.__dict__.pop('_leaf_score_impl', None)
+
+    def test_leaf_scoring_without_caches_builds_no_cache_context(self):
+        deep = DeepSearch(Search(PatternAnalyzer()))
+        deep.search._gear_context = lambda: self.fail('不应读取五档进度')
+        deep._tactical_count = lambda *args: self.fail('不应读取战术计数')
+        deep._extension_state = lambda *args: self.fail('不应读取延伸状态')
+        with patch.object(deep, '_leaf_score_impl', return_value=12.5):
+            self.assertEqual(deep._leaf_score(empty_board(), [], 'stale', BLACK), 12.5)
+
+    def test_single_turn_leaf_memo_keeps_path_isolation_and_scoring_reuse(self):
+        deep = DeepSearch(Search(PatternAnalyzer()))
+        deep._root_pass = dict(memo_leaves=True, leaves={})
+        deep._leaf_turn = WHITE
+        calls = []
+
+        def score(_board, branch, _status, _player, _contexts):
+            calls.append(tuple(branch))
+            return float(len(calls))
+
+        deep._leaf_score_impl = score
+        board = empty_board()
+        left = [(7, 7, BLACK, 1.0)]
+        right = [(7, 8, BLACK, 1.0)]
+        self.assertEqual(deep._leaf_score(board, left, 'stale', BLACK), 1.0)
+        self.assertEqual(deep._leaf_score(board, left, 'stale', BLACK), 1.0)
+        self.assertEqual(deep._leaf_score(board, right, 'stale', BLACK), 2.0)
+        self.assertEqual(len(calls), 2, '不同路径仍隔离，同一路径应复用')
+        deep._root_pass = None
+        deep.__dict__.pop('_leaf_score_impl', None)
+
+    def test_leaf_cache_toggle_does_not_change_score(self):
+        engine, board = build()
+        deep = engine.deep_search
+        deep._leaf_turn = WHITE
+        uncached = deep._leaf_score(board, [], 'stale', BLACK)
+        deep._begin_search_cache(board, False)
+        try:
+            cached = deep._leaf_score(board, [], 'stale', BLACK)
+            self.assertEqual(cached, uncached)
+        finally:
+            deep._reuse_active = False
+
     # ---------- 欠温续算 ----------
 
     def test_frontier_resume_uses_credit_plus_negative_temperature(self):

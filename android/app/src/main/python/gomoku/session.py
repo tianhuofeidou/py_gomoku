@@ -4,7 +4,9 @@
 GUI（play.py）与 CLI（play_cli.py）共用：落子后同步引擎内部状态，
 AI 轮次用 service.ai_move 计算并落子；人人对战可只分析当前局面而不落子。
 """
-from gomoku.game import Game, BLACK, WHITE
+from copy import copy, deepcopy
+
+from gomoku.game import Game, BLACK, WHITE, games
 from gomoku import service
 
 
@@ -12,12 +14,17 @@ class PlaySession:
     def __init__(self, sid='local'):
         self.sid = sid
         self.game = Game(human_player=BLACK, mode='ai', ai_mode='engine')
+        saved = games.get(sid)
+        if saved is not None:
+            self.game.history = saved.history[:]
         self.game.register(sid)
         self.engine = service.create_engine()
 
-    def reset(self, mode='ai', human_player=BLACK):
+    def reset(self, mode='ai', human_player=BLACK, *, external_engine=None):
         history = self.game.history[:]
-        self.game = Game(human_player=human_player, mode=mode, ai_mode='engine')
+        self.game = Game(human_player=human_player, mode=mode,
+                         engine=external_engine or 'python',
+                         ai_mode='external' if external_engine else 'engine')
         self.game.history = history
         self.game.register(self.sid)
         self.engine.reset()
@@ -56,7 +63,17 @@ class PlaySession:
         if player != game.current_player():
             return None
         board = game.board()
-        result = self.engine.analyze_turn(board, player)
+        # 保留本局盘面、档位、开局方向及参数；辅助分析建立独立搜索树。
+        engine = copy(self.engine)
+        engine.search = deepcopy(self.engine.search)
+        engine.deep_search = copy(self.engine.deep_search)
+        engine.deep_search.search = engine.search
+        engine.deep_search.clear_search_cache()
+        engine.deep_search._debug_observer = None
+        engine._searched_sides = self.engine._searched_sides.copy()
+        result = engine.analyze_turn(board, player)
+        self.analysis_leaf_status = engine.deep_search.leaf_eval_status()
+        self.analysis_opening_source = engine.opening_source
         part4 = result['part4_result']
         move = part4.get('move')
         ranked = part4.get('ranked') or []

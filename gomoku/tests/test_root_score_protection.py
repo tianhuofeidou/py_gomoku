@@ -17,7 +17,7 @@ class RootScoreProtectionTest(unittest.TestCase):
         board = empty_board()
         roots = {(7, 7): 100., (7, 9): 100.}
         before = copy.deepcopy((board, engine.search.sb, engine.search.sw,
-                                engine.search._direction_levels, engine.search.zero_history))
+                                engine.search._direction_levels, engine.search.gear_progress))
 
         def candidates(b, turn, n=5, plies=0):
             return [(r, c, w) for (r, c), w in roots.items()] if turn == player else [
@@ -40,7 +40,7 @@ class RootScoreProtectionTest(unittest.TestCase):
                 patch.object(deep, '_leaf_score_impl', side_effect=leaf) as score:
             rows = deep.rank_candidates(board, roots, player, complete_scores=complete)
         self.assertEqual(before, (board, engine.search.sb, engine.search.sw,
-                                  engine.search._direction_levels, engine.search.zero_history))
+                                  engine.search._direction_levels, engine.search.gear_progress))
         self.assertIsNone(deep._root_pass)
         self.assertEqual(engine.moves, [])
         for row in rows:

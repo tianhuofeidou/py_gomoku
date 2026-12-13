@@ -19,6 +19,12 @@ def engine_with(stones):
     return e, b
 
 
+def set_cell_state(e, player, r, c, subclass):
+    search = e.search
+    state = search.sb if player == BLACK else search.sw
+    search._write_tactical_state(state, player, r, c, subclass)
+
+
 class StepQualityTest(unittest.TestCase):
 
     def test_step_quality_ratio(self):
@@ -51,139 +57,162 @@ class StepQualityTest(unittest.TestCase):
 
 
 class CurrentLeafScoreTest(unittest.TestCase):
-    """第六章目标口径：读当前棋盘两张状态表，不读历史 ctx。"""
+    """旧诊断未提供下一手行棋方：只验证基础分与必杀档，不读历史 ctx。"""
+
+    def test_formal_values_are_one_shared_tuple(self):
+        ds = Engine().deep_search
+        self.assertIs(ds.MY_SUB_VALUE, ds.OPP_SUB_VALUE)
+        self.assertEqual(ds.MY_SUB_VALUE[5:17],
+                         (325.0, 275.0, 230.0, 185.0, 275.0, 230.0,
+                          170.0, 115.0, 90.0, 67.5, 45.0, 22.5))
 
     @staticmethod
     def _score(e, b, player=WHITE, ctx_branch=None):
+        # 合成 branch 仅供旧诊断接口兼容，不能据此猜测行棋方。
         return e.deep_search._leaf_score(
             b, [(7, 7, player, 60.0)], 'stale', player, ctx_branch or [])
 
     def test_root_five_wins_920(self):
         e, b = engine_with([])
-        e.search.sw[7][7] = 0
+        set_cell_state(e, WHITE, 7, 7, 0)
         self.assertEqual(self._score(e, b), 920.0)
 
     def test_root_strong_kill_850(self):
         for v in (1, 2, 3):
             e, b = engine_with([])
-            e.search.sw[7][7] = v
+            set_cell_state(e, WHITE, 7, 7, v)
             self.assertEqual(self._score(e, b), 850.0)
 
     def test_root_weak_kill_650(self):
         e, b = engine_with([])
-        e.search.sw[7][7] = 4
+        set_cell_state(e, WHITE, 7, 7, 4)
         self.assertEqual(self._score(e, b), 650.0)
 
     def test_opponent_five_strong_weak(self):
         cases = ((0, -920.0), (1, -700.0), (2, -700.0), (3, -700.0), (4, -500.0))
         for v, expected in cases:
             e, b = engine_with([])
-            e.search.sb[7][7] = v
+            set_cell_state(e, BLACK, 7, 7, v)
             self.assertEqual(self._score(e, b), expected)
 
     def test_priority_order(self):
         # 对方成五优先于我方强必杀
         e, b = engine_with([])
-        e.search.sw[7][7] = 1
-        e.search.sb[7][8] = 0
+        set_cell_state(e, WHITE, 7, 7, 1)
+        set_cell_state(e, BLACK, 7, 8, 0)
         self.assertEqual(self._score(e, b), -920.0)
         # 我方成五优先于对方成五
         e, b = engine_with([])
-        e.search.sw[7][7] = 0
-        e.search.sb[7][8] = 0
+        set_cell_state(e, WHITE, 7, 7, 0)
+        set_cell_state(e, BLACK, 7, 8, 0)
         self.assertEqual(self._score(e, b), 920.0)
         # 我方强必杀优先于对方弱必杀
         e, b = engine_with([])
-        e.search.sw[7][7] = 3
-        e.search.sb[7][8] = 4
+        set_cell_state(e, WHITE, 7, 7, 3)
+        set_cell_state(e, BLACK, 7, 8, 4)
         self.assertEqual(self._score(e, b), 850.0)
         # 对方强必杀优先于我方弱必杀
         e, b = engine_with([])
-        e.search.sw[7][7] = 4
-        e.search.sb[7][8] = 2
+        set_cell_state(e, WHITE, 7, 7, 4)
+        set_cell_state(e, BLACK, 7, 8, 2)
         self.assertEqual(self._score(e, b), -700.0)
 
     def test_count_does_not_matter(self):
         e, b = engine_with([])
         for c in (7, 8, 9):
-            e.search.sb[7][c] = 1
+            set_cell_state(e, BLACK, 7, c, 1)
         self.assertEqual(self._score(e, b), -700.0)
         e, b = engine_with([])
         for c in (7, 8, 9):
-            e.search.sw[7][c] = 4
+            set_cell_state(e, WHITE, 7, c, 4)
         self.assertEqual(self._score(e, b), 650.0)
 
     def test_no_kill_sum_and_tax(self):
         e, b = engine_with([])
-        e.search.sw[7][7] = 5          # a1_bbb = 400
-        e.search.sb[7][8] = 13         # b_bbb = 60
-        with mock.patch.object(e.search, '_target_gear', return_value=3):
-            score = self._score(e, b)
-        expected = 0.05 * 340 + 475 * (1 - math.exp(-340 / 500.0))
+        set_cell_state(e, WHITE, 7, 7, 5)   # a1_bbb = 325
+        set_cell_state(e, BLACK, 7, 8, 13)  # b_bbb = 90
+        score = self._score(e, b)
+        expected = 0.05 * 235 + 475 * (1 - math.exp(-235 / 500.0))
         self.assertAlmostEqual(score, expected)
 
-    def test_gear_coefficient(self):
+    def test_five_gears_do_not_change_ordinary_leaf(self):
         e, b = engine_with([])
-        e.search.sw[7][7] = 5
-        e.search.sb[7][8] = 13
-        with mock.patch.object(e.search, '_target_gear', return_value=1):
-            score_attack = self._score(e, b)   # 黑方 ×1.2 → D=328
-        with mock.patch.object(e.search, '_target_gear', return_value=4):
-            score_defend = self._score(e, b)   # 黑方 ×0.9 → D=346
-        self.assertLess(score_attack, score_defend)
-        self.assertAlmostEqual(score_attack, 0.05 * 328 + 475 * (1 - math.exp(-328 / 500.0)))
-        self.assertAlmostEqual(score_defend, 0.05 * 346 + 475 * (1 - math.exp(-346 / 500.0)))
+        set_cell_state(e, WHITE, 7, 7, 5)
+        set_cell_state(e, BLACK, 7, 8, 13)
+        e.search._advance_gear_progress(WHITE, 200)
+        score_attack = self._score(e, b)
+        e.search._advance_gear_progress(BLACK, 400)
+        score_defend = self._score(e, b)
+        self.assertEqual(score_attack, score_defend)
+
+    def test_same_shapes_cancel(self):
+        e, b = engine_with([])
+        set_cell_state(e, WHITE, 7, 7, 5)
+        set_cell_state(e, BLACK, 7, 8, 5)
+        self.assertEqual(self._score(e, b), 0.0)
+
+    def test_viewpoint_flip_has_opposite_score(self):
+        e, b = engine_with([])
+        set_cell_state(e, WHITE, 7, 7, 5)
+        set_cell_state(e, BLACK, 7, 8, 13)
+        white_score = self._score(e, b, player=WHITE)
+        black_score = self._score(e, b, player=BLACK)
+        self.assertAlmostEqual(white_score, -black_score)
 
     def test_negative_diff(self):
         e, b = engine_with([])
-        e.search.sw[7][7] = 13         # 我方 b_bbb = 120
-        e.search.sb[7][8] = 5          # 对方 a1_bbb = 250
-        e.search.sb[8][8] = 5          # 对方 a1_bbb = 250
-        with mock.patch.object(e.search, '_target_gear', return_value=3):
-            score = self._score(e, b)
-        expected = -(0.05 * 380 + 475 * (1 - math.exp(-380 / 500.0)))
+        set_cell_state(e, WHITE, 7, 7, 13)  # 我方 b_bbb = 90
+        set_cell_state(e, BLACK, 7, 8, 5)   # 对方 a1_bbb = 325
+        set_cell_state(e, BLACK, 8, 8, 5)   # 对方 a1_bbb = 325
+        score = self._score(e, b)
+        expected = -(0.05 * 560 + 475 * (1 - math.exp(-560 / 500.0)))
         self.assertAlmostEqual(score, expected)
 
     def test_occupied_cells_ignored(self):
         e, b = engine_with([])
-        b[7][7] = WHITE          # 只改棋盘，不调用 on_move，隔离测试扫描跳过占位格
-        e.search.sw[7][7] = 5
-        with mock.patch.object(e.search, '_target_gear', return_value=3):
-            self.assertEqual(self._score(e, b), 0.0)
+        b[7][7] = WHITE
+        e.search.sw[7][7] = 5    # 刻意在已占点留下旧子类；重建时必须忽略
+        e.search._rebuild_subclass_indexes(b)
+        self.assertEqual(self._score(e, b), 0.0)
 
     def test_no_clamp_extreme(self):
         e, b = engine_with([])
         for r in range(15):
             for c in range(15):
-                e.search.sw[r][c] = 5
-        with mock.patch.object(e.search, '_target_gear', return_value=3):
-            score = self._score(e, b)
+                set_cell_state(e, WHITE, r, c, 5)
+        score = self._score(e, b)
         self.assertGreater(score, 1000.0)
-        self.assertAlmostEqual(score, 0.05 * 90000 + 475 * (1 - math.exp(-180)))
+        self.assertAlmostEqual(score, 0.05 * 73125 + 475 * (1 - math.exp(-146.25)))
 
     def test_ctx_branch_does_not_affect_score(self):
         e, b = engine_with([])
-        e.search.sw[7][7] = 5
-        e.search.sb[7][8] = 13
+        set_cell_state(e, WHITE, 7, 7, 5)
+        set_cell_state(e, BLACK, 7, 8, 13)
         old_style_ctx = [{'camp': 1, 'cand_sub_ids': [0, 0], 'gear': 3},
                          {'camp': 0, 'cand_sub_ids': [1, 2, 3], 'gear': 3}]
-        with mock.patch.object(e.search, '_target_gear', return_value=3):
-            s1 = self._score(e, b, ctx_branch=old_style_ctx)
-            s2 = self._score(e, b, ctx_branch=[])
+        s1 = self._score(e, b, ctx_branch=old_style_ctx)
+        s2 = self._score(e, b, ctx_branch=[])
         self.assertEqual(s1, s2)
+
+    def test_gear_progress_does_not_affect_ordinary_leaf(self):
+        e, b = engine_with([])
+        set_cell_state(e, WHITE, 7, 7, 5)
+        set_cell_state(e, BLACK, 7, 8, 13)
+        before = self._score(e, b)
+        e.search._advance_gear_progress(WHITE, 90)
+        self.assertEqual(self._score(e, b), before)
 
     def test_black_root_symmetry(self):
         e, b = engine_with([])
-        e.search.sb[7][7] = 0
+        set_cell_state(e, BLACK, 7, 7, 0)
         self.assertEqual(self._score(e, b, player=BLACK), 920.0)
         e, b = engine_with([])
-        e.search.sw[7][7] = 0
+        set_cell_state(e, WHITE, 7, 7, 0)
         self.assertEqual(self._score(e, b, player=BLACK), -920.0)
 
     def test_empty_board_zero(self):
         e, b = engine_with([])
-        with mock.patch.object(e.search, '_target_gear', return_value=3):
-            self.assertEqual(self._score(e, b), 0.0)
+        self.assertEqual(self._score(e, b), 0.0)
 
 
 class LeafScoreTest(unittest.TestCase):

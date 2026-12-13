@@ -15,7 +15,8 @@ A, O, B = (7, 7), (8, 7), (9, 7)
 
 def snapshot(board, search, branch=(), contexts=()):
     return deepcopy((board, search.sb, search.sw, search._direction_levels,
-                     search.gear, search.zero_history, search.zero_active,
+                     search.gear, search.gear_progress, search._gear_active,
+                     search._position_bits, search._symmetry_mismatches,
                      branch, contexts))
 
 
@@ -98,7 +99,6 @@ class ZeroCostContinuationTest(unittest.TestCase):
             stack.enter_context(patch.object(search, 'tactical_candidates', side_effect=tactical))
             # 控制正式普通入口，避免D的真实初选把合成的单分支变成多分支。
             stack.enter_context(patch.object(search, '_ordinary_candidates', side_effect=fallback))
-            stack.enter_context(patch.object(search, '_fallback', side_effect=fallback))
             stack.enter_context(patch.object(search, '_fallback_by_count', side_effect=fallback))
             stack.enter_context(patch.object(search, 'on_move', side_effect=record))
             stack.enter_context(patch.object(deep, '_leaf_score', side_effect=observe))
@@ -312,7 +312,7 @@ class ZeroCostContinuationTest(unittest.TestCase):
                 return None, {}
 
             with patch.object(search, 'tactical_candidates', side_effect=tactical), \
-                 patch.object(search, '_fallback', return_value=[(*A, 1.0)]):
+                 patch.object(search, '_ordinary_candidates', return_value=[(*A, 1.0)]):
                 deep.rank_candidates(board, {A: 1.0}, side, complete_scores=True)
                 debt = 1.0-deep._dt(0.0)
                 for r, c, p in ((*A, side), (*O, 3-side)):
@@ -324,7 +324,8 @@ class ZeroCostContinuationTest(unittest.TestCase):
                 # 换根后按当前深度0拨入64，旧深度不构成硬停止条件。
                 before = snapshot(board, search)
                 with patch.object(search, 'on_move', side_effect=AssertionError('欠温未清不得补普通步')):
-                    deep.rank_candidates(board, {B: 100.0}, side, complete_scores=True)
+                    rows = deep.rank_candidates(board, {B: 100.0}, side, complete_scores=True)
+                    self.assertEqual([(row['r'], row['c']) for row in rows], [B])
                     self.assertEqual(deep.cache_stats['frontier_resumes'], 1)
                     self.assertEqual(deep._tree_root['frontier']['temperature'], debt+64.)
                     self.assertEqual(deep._tree_root['resume_values'][(side, True)], debt+64.)

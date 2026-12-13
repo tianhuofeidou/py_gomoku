@@ -72,7 +72,7 @@ def snapshot(board, search):
     return copy.deepcopy((
         board, search.sb, search.sw, search._direction_levels,
         search.gear, search.gear_progress, search._gear_active,
-        search.zero_history, search.zero_active,
+        search._position_bits, search._symmetry_mismatches,
     ))
 
 
@@ -135,7 +135,7 @@ class RefineFormulaTest(unittest.TestCase):
         captured = []
 
         def fake_fallback(self, b, attack_n, defend_n, player=WHITE,
-                          with_score=False):
+                          with_score=False, **kwargs):
             # 故意只给防守侧（黑表）三个已知子类点。
             return [(5, 4, 1.0), (6, 4, 1.0), (4, 4, 1.0)]
 
@@ -211,11 +211,11 @@ class PoolAndRoleTest(unittest.TestCase):
                 return []
 
             def fake_fallback(self, b, attack_n, defend_n, player=WHITE,
-                              with_score=False):
+                              with_score=False, **kwargs):
                 return [(*sentinel, 1.0)] if native else []
 
             with patch.object(Search, '_candidate_score',
-                              side_effect=lambda b, r, c, p, m: score((r, c))), \
+                              side_effect=lambda b, r, c, p, m, *_cached: score((r, c))), \
                     patch.object(Search, '_fallback_by_count', fake_fallback), \
                     patch.object(ordinary_selector, '_potential_strength',
                                  return_value=0), \
@@ -234,7 +234,7 @@ class PoolAndRoleTest(unittest.TestCase):
         rows, sig_calls = [], []
 
         def fake_fallback(self, b, attack_n, defend_n, player=WHITE,
-                          with_score=False):
+                          with_score=False, **kwargs):
             return []
 
         def fake_sig(b, syms, r, c, side):

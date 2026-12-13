@@ -83,9 +83,7 @@ SUBCLASS_PARENT = [
 assert len(SUBCLASS_NAMES) == 18 and len(SUBCLASS_PARENT) == 18
 
 # 含四的档位：成五(0)/活四(1)/双眠四(2)/四三(3) + A1 系单眠四·冲四(5-8)。
-# 用途：判定对手"堵四之后是否自己成四"（反四）——四三是三步杀，
-# 只逼得动对手一手；对手那一手若在堵掉冲四的同时自己成四，先手易主，
-# 三步杀跑不过。判据见 Search._d34_is_defensible。
+# 用于识别堵四兼反击的着法；四三能否继续强制链见 _d34_is_defensible。
 FOUR_GRADES = frozenset((0, 1, 2, 3, 5, 6, 7, 8))
 
 # 缓存身份包含候选合并政策；不是可调参数。
@@ -117,6 +115,8 @@ DIR_LEVEL = {
     'SLEEP3': 4, 'LIVE2': 4,
     'SLEEP2': 5, 'DEAD': 5, 'SINGLE': 5, 'NONE': 5,
 }
+# 同轴两条冲四仍占一个方向槽，但有两个不同的成五点。
+DIR_DOUBLE_FOUR = 6
 
 # ============================================================
 # 候选点评分常量（占位值，待调优——集中管理，为遗传算法留接口）
@@ -124,6 +124,36 @@ DIR_LEVEL = {
 # 邻近度：距离衰减（1格/2格）与方向价值（同线/异线）
 PROX_DIST_W = {1: 1.0, 2: 0.5}      # 距离衰减：紧贴子权重高
 PROX_DIR_W = {'line': 2.0, 'other': 0.5}  # 方向：同线可连价值高
+_DEFAULT_PROX_OFFSETS = tuple(
+    (dr, dc, PROX_DIST_W[max(abs(dr), abs(dc))] *
+     (PROX_DIR_W['line'] if (dr == 0 or dc == 0 or abs(dr) == abs(dc))
+      else PROX_DIR_W['other']))
+    for dr in range(-2, 3) for dc in range(-2, 3)
+    if (dr, dc) != (0, 0)
+)
+_DEFAULT_PROX_DIST_W = dict(PROX_DIST_W)
+_DEFAULT_PROX_DIR_W = dict(PROX_DIR_W)
+
+def ident(r, c): return r, c
+def rot90(r, c): return c, SIZE - 1 - r
+def rot180(r, c): return SIZE - 1 - r, SIZE - 1 - c
+def rot270(r, c): return SIZE - 1 - c, r
+def mir_h(r, c): return SIZE - 1 - r, c
+def mir_v(r, c): return r, SIZE - 1 - c
+def mir_d1(r, c): return c, r
+def mir_d2(r, c): return SIZE - 1 - c, SIZE - 1 - r
+
+
+_SYMMETRY_TRANSFORMS = (ident, rot90, rot180, rot270,
+                        mir_h, mir_v, mir_d1, mir_d2)
+# 每个落点只保存可能受影响的配对：槽0（四元旋转环）有两个相邻点，
+# 其余五个不动点变换各至多一个；槽号映射按变换序号固定。
+_SYMMETRY_NEIGHBORS = tuple(
+    tuple((slot, rr, cc) for slot, transform in
+          ((0, rot90), (1, rot180), (0, rot270), (2, mir_h),
+           (3, mir_v), (4, mir_d1), (5, mir_d2))
+          for rr, cc in (transform(r, c),) if (rr, cc) != (r, c))
+    for r in range(SIZE) for c in range(SIZE))
 
 # 邻近度综合：自家/对家权重（进攻 vs 防守 vs 攻防一体）
 NEIGHBOR_W = {
@@ -151,38 +181,13 @@ TYPE_SCORE = {
 }
 
 # ============================================================
-# 旧四档压力辅助（保留叶子评分与旧查询口径；普通候选使用下方五档政策）
-#   档位 1-4：4攻1防 / 3攻2防 / 2攻3防 / 1攻4防
-#   以下四档仅用于旧辅助查询；正式普通候选见 ORDINARY_GEAR_PROFILE。
-#   压力只看 1 级(THREAT) 与 2 级(POTEN)，0 级由上层必杀判定单独处理；
-#   历史 0 级事件作为“杀势动量”参与档位切换。
-# ============================================================
+# 普通候选五档策略，关闭时采用均衡配额。
 GEAR_ENABLED = True
-GEAR_PROFILE = {
-    1: (1, 4),   # 1攻4防
-    2: (2, 3),   # 2攻3防
-    3: (3, 2),   # 3攻2防
-    4: (4, 1),   # 4攻1防
-}
 DEFAULT_GEAR = 3
 
-# 子类区间（18 子类编号）
-A1_SUBCLASSES = (5, 6, 7, 8)     # a1 系：眠四/冲四
-A2_SUBCLASSES = (9, 10, 11, 12)  # a2 系：活三
-B_SUBCLASSES = (13, 14, 15, 16)  # b 系：眠三/活二
+# 普通位图的固定原始子类范围；四三是否降级仍按当前盘面判断。
+_ordinary_index_grades = frozenset((3, *range(5, 17)))
 
-# 压力权重：a1(冲四) > a2(活三) > b(潜力)
-GEAR_W_A1 = 4.0
-GEAR_W_A2 = 2.0
-GEAR_W_B = 0.5
-# 历史 0 级杀势动量权重（一次新杀势 ≈ 1.25 个冲四差）
-GEAR_W_ZERO = 5.0
-# 历史 0 级事件窗口（步数）
-GEAR_ZERO_WINDOW = 10
-# 档位阈值（score = 当前压力差 + 历史动量）
-GEAR_THRESHOLDS = (2.0, -1.0, -3.0)   # score>=t1→4档；t2<=score<t1→3档；t3<=score<t2→2档；score<t3→1档
-
-# 普通候选的新五档政策；旧四档压力参数仅保留给叶子评估/旧辅助查询。
 ORDINARY_GEAR_PROFILE = {1: (0, 4), 2: (1, 3), 3: (2, 2), 4: (3, 1), 5: (4, 0)}
 GEAR_PROGRESS_LIMIT = 100
 # 状态表描述“下一空点落下后的棋型”：0对应已有冲四，1对应已有活三。
@@ -292,19 +297,36 @@ class Search:
         self.scope = SearchScope()            # 棋段区计算（增量更新的唯一范围来源）
         self.sb = [[17] * SIZE for _ in range(SIZE)]   # 黑状态表（none=17）
         self.sw = [[17] * SIZE for _ in range(SIZE)]   # 白状态表
+        # 只统计双方原始子类 0..16；占点和无用空点均为 17，不入索引。
+        self._subclass_counts = {BLACK: [0] * 17, WHITE: [0] * 17}
+        # 六类战术候选的增量位图。第 r*SIZE+c 位对应 (r,c)，最低位先取，
+        # 只由黑白 18 子类状态表维护，不能从四方向缓存反推子类。
+        self._tactical_bits = {
+            'w_five': 0, 'b_five': 0,
+            'w_vcf': 0, 'b_vcf': 0,
+            'w_d33': 0, 'b_d33': 0,
+        }
+        # 黑白各一张普通初筛位图，与战术位图使用相同坐标编码；四三可同时入两图。
+        self._ordinary_bits = {BLACK: 0, WHITE: 0}
         # 每个空点的四方向档位，按 r*SIZE+c 索引；黑白缓存独立。
         # 空盘均为档位 5。占点的旧档位不参与判定，撤销时由 journal 恢复。
         self._direction_levels = {
             BLACK: [[5] * len(DIRECTIONS) for _ in range(SIZE * SIZE)],
             WHITE: [[5] * len(DIRECTIONS) for _ in range(SIZE * SIZE)],
         }
+        # 黑白独立的默认邻近度缓存；保存到已占格，落点自身不计入。
+        self._proximity_tables = {
+            BLACK: [0.0] * (SIZE * SIZE),
+            WHITE: [0.0] * (SIZE * SIZE),
+        }
         # 五档状态属于当前路径；黑白视角互补，不能各自漂移。
         self.gear = {BLACK: DEFAULT_GEAR, WHITE: DEFAULT_GEAR}
-        # 历史 0 级事件用普通 list，窗口大小动态读 GEAR_ZERO_WINDOW（GA 可调）
-        self.zero_history = {BLACK: [], WHITE: []}
-        self.zero_active = {BLACK: False, WHITE: False}   # 防同一杀势连续多步重复计数
         self.gear_progress = {BLACK: 0, WHITE: 0}
         self._gear_active = {BLACK: frozenset(), WHITE: frozenset()}
+        # 精确局面键：黑、白各用225位整数，低位对应行优先格点。
+        self._position_bits = (0, 0)
+        # 恒等变换恒成立；其余六个槽依次为旋转四元环、180度及四种镜像。
+        self._symmetry_mismatches = [0] * 6
 
     # ---------- 增量刷新状态表 ----------
 
@@ -315,27 +337,29 @@ class Search:
         对区内每个空点，新落子只改变与它共线的一个方向；复用其余三方向
         的档位，再合成同一套 18 子类。黑白双方使用相同的更新路径。
 
-        journal：可选哈希表，记录本次更新中“首次被修改格子”的旧值，
-                 用于深推模拟后的状态表回滚。
-        record_history：是否记录旧叶子评分使用的真实0级历史；模拟传False。
+        journal：可选哈希表，记录格子和派生索引首次修改前的旧值，
+                 用于深推模拟后的成对回滚。
+        record_history 为已有调用保留，五档状态更新不依赖该参数。
                         五档进度在真实/模拟路径均推进，模拟必须用journal恢复。
         """
         # 模拟也推进本分支的档位，restore时恢复；不能把真实根档位套给后代。
         if journal is not None:
             journal.setdefault((id(self), -1, -1),
                                (self.gear.copy(), self.gear_progress.copy(),
-                                self._gear_active.copy()))
+                                 self._gear_active.copy()))
+            journal.setdefault((id(self), -5, -5), self._position_bits)
+        bit = 1 << (r * SIZE + c)
+        self._update_symmetry_counts(board, r, c, player, journal)
+        black, white = self._position_bits
+        self._position_bits = ((black | bit, white) if player == BLACK
+                               else (black, white | bit))
+        self._update_proximity(r, c, player, journal)
         # 落子点已占：双方状态表立即置无用，日志保留旧值供模拟回滚。
-        self._write_state(self.sb, r, c, 17, journal)
-        self._write_state(self.sw, r, c, 17, journal)
+        self._write_tactical_state(self.sb, BLACK, r, c, 17, journal)
+        self._write_tactical_state(self.sw, WHITE, r, c, 17, journal)
         region = self.scope._both_segment_scope(board, r, c)
         self._update(board, region, r, c, journal)
         self._record_gear_threats(board, player)
-        # 每个真实棋步更新双方杀势及历史窗口，同一杀势持续存在只计一次。
-        # 深推模拟不记录，避免假设棋步污染真实历史。
-        if record_history:
-            self._record_zero_event(board, BLACK)
-            self._record_zero_event(board, WHITE)
 
     def _write_state(self, state, r, c, new_val, journal=None):
         """写状态表；若传入 journal，首次修改该格时记录旧值。"""
@@ -348,23 +372,108 @@ class Search:
                 journal[key] = old
         state[r][c] = new_val
 
+    @staticmethod
+    def _tactical_key(player, subclass):
+        """返回子类对应的战术位图键；方向档位不参与此映射。"""
+        prefix = 'b' if player == BLACK else 'w'
+        if subclass == 0:
+            return prefix + '_five'
+        if subclass in (1, 2, 3):
+            return prefix + '_vcf'
+        if subclass == 4:
+            return prefix + '_d33'
+        return None
+
+    def _write_tactical_state(self, state, player, r, c, new_val, journal=None):
+        """写入原始子类并同步计数、普通位图和战术位图；不用于方向档位。"""
+        old = state[r][c]
+        if old == new_val:
+            return
+        self._write_state(state, r, c, new_val, journal)
+        counts = self._subclass_counts[player]
+        if journal is not None:
+            key = (id(self), -3, player)
+            if key not in journal:
+                journal[key] = counts.copy()
+        if old < 17:
+            counts[old] -= 1
+        if new_val < 17:
+            counts[new_val] += 1
+        # 普通资格独立于战术档；例如 17↔16 不进战术更新，仍要改普通位图。
+        ordinary = new_val in _ordinary_index_grades
+        if ordinary != (old in _ordinary_index_grades):
+            bits = self._ordinary_bits[player]
+            if journal is not None:
+                journal.setdefault((id(self), -4, player), bits)
+            bit = 1 << (r * SIZE + c)
+            self._ordinary_bits[player] = bits | bit if ordinary else bits & ~bit
+        if old > 4 and new_val > 4:
+            return
+        old_key = self._tactical_key(player, old)
+        new_key = self._tactical_key(player, new_val)
+        if old_key == new_key:
+            return
+        if journal is not None:
+            key = (id(self), -2, -2)
+            if key not in journal:
+                journal[key] = self._tactical_bits.copy()
+        bit = 1 << (r * SIZE + c)
+        if old_key is not None:
+            self._tactical_bits[old_key] &= ~bit
+        if new_key is not None:
+            self._tactical_bits[new_key] |= bit
+
     def restore(self, journal):
-        """成对恢复子类表、方向缓存和五档进度；journal的键由对象身份区分。"""
+        """成对恢复子类表及其索引、方向缓存和五档进度。"""
         tables = {id(table): table for table in (
             self.sb, self.sw,
             self._direction_levels[BLACK], self._direction_levels[WHITE])}
+        tables.update({id(table): table for table in self._proximity_tables.values()})
         for (sid, r, c), old in journal.items():
             if sid == id(self):
-                self.gear, self.gear_progress, self._gear_active = old
+                if (r, c) == (-1, -1):
+                    self.gear, self.gear_progress, self._gear_active = old
+                elif (r, c) == (-2, -2):
+                    self._tactical_bits = old.copy()
+                elif (r, c) == (-5, -5):
+                    self._position_bits = old
+                elif (r, c) == (-6, -6):
+                    self._symmetry_mismatches[:] = old
+                elif r == -3:
+                    self._subclass_counts[c][:] = old
+                elif r == -4:
+                    self._ordinary_bits[c] = old
             else:
-                tables[sid][r][c] = old
+                if c == -4:
+                    tables[sid][r] = old
+                else:
+                    tables[sid][r][c] = old
+
+    def _write_proximity(self, player, index, value, journal=None):
+        table = self._proximity_tables[player]
+        if table[index] == value:
+            return
+        if journal is not None:
+            key = (id(table), index, -4)
+            if key not in journal:
+                journal[key] = table[index]
+        table[index] = value
+
+    def _update_proximity(self, r, c, player, journal=None):
+        """落子色对周围两格的增量，最多24个点且不含自身。"""
+        table = self._proximity_tables[player]
+        for dr, dc, weight in _DEFAULT_PROX_OFFSETS:
+            rr, cc = r + dr, c + dc
+            if in_board(rr, cc):
+                index = rr * SIZE + cc
+                self._write_proximity(player, index, table[index] + weight, journal)
 
     def _update(self, board, region, move_r, move_c, journal=None):
         """棋段区只重算受本手影响的方向，其他方向沿用上次同步后的档位。"""
         for r, c in region:
             if board[r][c] != EMPTY:
-                self._write_state(self.sb, r, c, 17, journal)
-                self._write_state(self.sw, r, c, 17, journal)
+                self._write_tactical_state(self.sb, BLACK, r, c, 17, journal)
+                self._write_tactical_state(self.sw, WHITE, r, c, 17, journal)
                 continue
             # 棋段区由落子点的四条线构成；除落点自身外，每点只共享一条线。
             if r == move_r:
@@ -386,18 +495,25 @@ class Search:
                 levels = self._direction_levels[player]
                 # 子类没变时方向档位也可能已变，仍须独立记录并回滚。
                 self._write_state(levels, index, axis, level, journal)
-                self._write_state(
-                    state, r, c, self._classify_levels(levels[index]), journal)
+                self._write_tactical_state(
+                    state, player, r, c,
+                    self._classify_levels(levels[index]), journal)
 
     # ---------- 单点评估（模拟落子 → 18 子类） ----------
 
     def rebuild_all(self, board):
-        """全盘重建黑白子类表、四方向缓存，并清除真实对局的杀势历史。
+        """全盘重建黑白子类表及其索引、四方向缓存，并重置五档进度。
         悔棋或载入棋盘后不能复用旧方向；全量扫描也不读取方向缓存，
         因此可以作为增量更新的独立对照。
         """
+        black_bits = white_bits = 0
+        self._symmetry_mismatches[:] = self._count_board_symmetries(board)
         for r in range(SIZE):
             for c in range(SIZE):
+                if board[r][c] == BLACK:
+                    black_bits |= 1 << (r * SIZE + c)
+                elif board[r][c] == WHITE:
+                    white_bits |= 1 << (r * SIZE + c)
                 index = r * SIZE + c
                 for player, state in ((BLACK, self.sb), (WHITE, self.sw)):
                     levels = (self._point_levels(board, r, c, player)
@@ -405,17 +521,75 @@ class Search:
                     self._direction_levels[player][index][:] = levels
                     state[r][c] = (self._classify_levels(levels)
                                    if board[r][c] == EMPTY else 17)
-        self.zero_history = {BLACK: [], WHITE: []}
-        self.zero_active = {BLACK: False, WHITE: False}
+        self._position_bits = (black_bits, white_bits)
+        self._rebuild_subclass_indexes(board)
+        for player, table in self._proximity_tables.items():
+            for r in range(SIZE):
+                for c in range(SIZE):
+                    table[r * SIZE + c] = sum(
+                        weight for dr, dc, weight in _DEFAULT_PROX_OFFSETS
+                        if in_board(r + dr, c + dc) and
+                        board[r + dr][c + dc] == player)
         self.gear = {BLACK: DEFAULT_GEAR, WHITE: DEFAULT_GEAR}
         self.gear_progress = {BLACK: 0, WHITE: 0}
-        # 只有静态棋盘时没有历史动量，不为载入时已经存在的威胁追补积分。
+        # 只有静态棋盘时没有逐手进度，不为载入时已经存在的威胁追补积分。
         self._gear_active = {p: frozenset(self._gear_threats(board, p))
                              for p in (BLACK, WHITE)}
 
+    def _rebuild_subclass_indexes(self, board):
+        """从两张原始子类表重建空点计数及战术、普通位图，不读取方向档位。"""
+        self._tactical_bits = dict.fromkeys(self._tactical_bits, 0)
+        self._ordinary_bits = {BLACK: 0, WHITE: 0}
+        sides = ((BLACK, self.sb), (WHITE, self.sw))
+        for player, _state in sides:
+            self._subclass_counts[player][:] = [0] * 17
+        for r in range(SIZE):
+            for c in range(SIZE):
+                if board[r][c] != EMPTY:
+                    continue
+                bit = 1 << (r * SIZE + c)
+                for player, state in sides:
+                    grade = state[r][c]
+                    if grade < 17:
+                        self._subclass_counts[player][grade] += 1
+                    if grade <= 4:
+                        key = self._tactical_key(player, grade)
+                        self._tactical_bits[key] |= bit
+                    if grade in _ordinary_index_grades:
+                        self._ordinary_bits[player] |= bit
+
+    @staticmethod
+    def _count_board_symmetries(board):
+        counts = [0] * 6
+        transforms = ((rot90, 0), (rot180, 1), (rot270, 0),
+                      (mir_h, 2), (mir_v, 3), (mir_d1, 4), (mir_d2, 5))
+        for r in range(SIZE):
+            for c in range(SIZE):
+                value = board[r][c]
+                rr, cc = rot90(r, c)
+                if value != board[rr][cc]:
+                    counts[0] += 1
+                index = r * SIZE + c
+                for transform, slot in transforms[1:2] + transforms[3:]:
+                    rr, cc = transform(r, c)
+                    if index < rr * SIZE + cc and value != board[rr][cc]:
+                        counts[slot] += 1
+        return counts
+
+    def _update_symmetry_counts(self, board, r, c, player, journal=None):
+        if journal is not None:
+            journal.setdefault((id(self), -6, -6), self._symmetry_mismatches.copy())
+        for slot, rr, cc in _SYMMETRY_NEIGHBORS[r * SIZE + c]:
+            target = board[rr][cc]
+            # 落点原为空：与目标原先不等、落后变等时-1；目标空则+1。
+            if target == EMPTY:
+                self._symmetry_mismatches[slot] += 1
+            elif target == player:
+                self._symmetry_mismatches[slot] -= 1
+
     def _direction_level(self, board, r, c, player, dr, dc):
-        """单方向档位（0 五连 … 5 无）：等价于「analyze_direction 的记录取
-        DIR_LEVEL 最小值」，但不构造棋型记录、不算子类名与 gap_sides。
+        """单方向档位（0 五连 … 5 无，6 同轴双四），不构造棋型记录和子类名。
+        同轴的多个五格窗口按不同空点去重。
 
         改这里之前必须读完下面两条，否则会静默改变状态表编号（进而改变候选分、
         攻防档位与叶子评估）：
@@ -457,6 +631,9 @@ class Search:
             lv = DIR_LEVEL[self.pattern._classify(item)]
             if lv < best:
                 best = lv
+        if len(items) > 1 and best == DIR_LEVEL['SLEEP4']:
+            if len(self._five_points(board, r, c, player, directions=((dr, dc),))) > 1:
+                return DIR_DOUBLE_FOUR
         if len(items) == 1 and self.pattern._classify(items[0]) == 'SINGLE':
             lt5 = items[0]['l_edge'][1]
             rt5 = items[0]['r_edge'][1]
@@ -495,7 +672,7 @@ class Search:
         判定顺序（组合优先于单档）：
           n0>=1 → five(0)      ：任一方向成五
           n1>=1 → live4(1)     ：任一方向活四
-          n2>=2 → d44(2)       ：双眠四（两个方向冲四）
+          n2>=2 或同轴双四 → d44(2)：存在两个不同的成五点
           n2>=1且n3>=1 → d34(3)：眠四+活三（三四）
           n3>=2 → d33(4)       ：双三（两个方向活三）
           恰 1 个眠四 → a1 系(5-8)：按其余方向 B(眠三/活二)数量细分
@@ -510,7 +687,7 @@ class Search:
             return 0                    # five
         if n1 >= 1:
             return 1                    # live4
-        if n2 >= 2:
+        if n2 >= 2 or DIR_DOUBLE_FOUR in levels:
             return 2                    # d44
         if n2 >= 1 and n3 >= 1:
             return 3                    # d34
@@ -531,48 +708,72 @@ class Search:
     # ---------- 候选点分类（检测优先级） ----------
 
     def candidates(self, board):
-        """按检测优先级分类候选点（只看 0 必杀级，命中即止）：
-        w_five/b_five : 白/黑五连点   —— direct（落子即胜 / 必须直接堵）
-        w_vcf/b_vcf   : 白/黑 VCF     —— live4(活四)+d44(双眠四)+d34(眠四+活三)
-                                         白侧直下；黑侧反推堵点后进深推
-        w_d33/b_d33   : 白/黑双三点   —— 两个活三叠加，必杀级
-        说明：活三（a2 系）是威胁(1)非必杀 → 不进检测优先级，由普通五档候选处理。
+        """返回白黑双方成五、VCF（活四、双眠四、四三）、双三的六档完整列表。
+
+        每档独立、按行列排序；不按行棋方提前返回，也不做四三降级。
         """
-        def pts(state, ids):
-            return [(r, c) for r in range(SIZE) for c in range(SIZE)
-                    if board[r][c] == EMPTY and state[r][c] in ids]
-        five = (0,)
-        vcf = (1, 2, 3)                     # live4(活四) + d44(双眠四) + d34(眠四+活三)
         return {
-            'w_five': pts(self.sw, five),
-            'b_five': pts(self.sb, five),
-            'w_vcf': pts(self.sw, vcf),
-            'b_vcf': pts(self.sb, vcf),
-            'w_d33': pts(self.sw, (4,)),
-            'b_d33': pts(self.sb, (4,)),
+            key: self._tactical_points(board, key)
+            for key in ('w_five', 'b_five', 'w_vcf', 'b_vcf', 'w_d33', 'b_d33')
         }
 
-    def tactical_candidates(self, board, player):
+    def _tactical_points(self, board, key):
+        """按单个战术档提取位图坐标；空位图不调用坐标提取。"""
+        bits = self._tactical_bits[key]
+        if not bits:
+            return []
+        return self._bitmap_points(board, bits)
+
+    def _ordinary_points(self, board, player):
+        """按行优先取普通初筛空点；原始四三须由调用方再检查反四。"""
+        return self._bitmap_points(board, self._ordinary_bits[player])
+
+    @staticmethod
+    def _bitmap_points(board, bits):
+        """按最低置位优先提取位图坐标；忽略当前已占点。"""
+        out = []
+        while bits:
+            low = bits & -bits
+            index = low.bit_length() - 1
+            r, c = divmod(index, SIZE)
+            if board[r][c] == EMPTY:
+                out.append((r, c))
+            bits ^= low
+        return out
+
+    def _gear_candidate_points(self, board, player):
+        """取该方已有成五、VCF、双三位图的并集坐标，不引入持久缓存。"""
+        prefix = 'b' if player == BLACK else 'w'
+        bits = (self._tactical_bits[prefix + '_five']
+                | self._tactical_bits[prefix + '_vcf']
+                | self._tactical_bits[prefix + '_d33'])
+        return self._bitmap_points(board, bits)
+
+    def tactical_candidates(self, board, player, *, root=False):
         """顶层与深推共用的强制攻防优先级；返回 (原因, 带权候选)。
 
-        特例：我方 VCF 档里的四三（d34）先过"反四"检测——若被对手的堵四兼成四
-        防住，就从必杀档降级（状态表不动，只降本次决策身份）；本档若因此变空，
-        自动让位给下一档（对方 VCF 的反推堵点）。判据见 _d34_is_defensible。
-        防守档统一先用E交C（非空），否则用D；无解仍返回原防守reason与空字典。"""
-        c = self.candidates(board)
+        按优先级逐档从位图取点；空位图跳过，命中有效档后不再提取低档。
+        双方 VCF 档里的四三（d34）先过反四检测；被化解则从当前档移除，
+        不改状态表。整档为空则继续检查后续档。判据见 _d34_is_defensible。
+        仅真实决策根（root=True）在防守前查连续冲四证明。深推或根节点未证明时用E交C（非空），否则用D；无解仍返回原防守reason与空字典。"""
         mine, other = ('b', 'w') if player == BLACK else ('w', 'b')
         for owner, prefix, kind in (
                 ('my', mine, 'five'), ('opp', other, 'five'),
                 ('my', mine, 'vcf'), ('opp', other, 'vcf'),
                 ('my', mine, 'd33'), ('opp', other, 'd33')):
-            points = c[prefix + '_' + kind]
-            if owner == 'my' and kind == 'vcf':
+            points = self._tactical_points(board, prefix + '_' + kind)
+            if kind == 'vcf':
                 points = [p for p in points
-                          if not self._d34_is_defensible(board, p[0], p[1], player)]
+                          if not self._d34_is_defensible(board, *p, player if owner == 'my' else 3 - player)]
             if not points:
                 continue
             if owner == 'my' or kind == 'five':
                 return owner + '-' + kind, {p: 100.0 for p in points}
+            # 只在原本进入 ECD 防守合并的两个入口尝试证明；证明不受常规深推预算限制。
+            if root:
+                proof = self._vcf_proof(board, player)
+                if proof is not None:
+                    return 'my-vcf-proof', {proof: 100.0}
             # E是各来源防点并集，D是交集。先找E中我方能成四的点；
             # 非空只展开E交C，否则只展开D。E外纯冲四不额外补入。
             defense = {}
@@ -593,6 +794,97 @@ class Search:
             return owner + '-' + kind, selected
         return None, {}
 
+    def _vcf_proof(self, board, player):
+        """在真实双状态表上穷尽连续冲四路线；有证明时返回第一手，否则None。
+
+        只在调用方已确认进入 opp-vcf/opp-d33 时使用。每个分支都同步模拟棋盘与
+        Search 状态并 journal 回滚；memo 仅属于本次检测，不设深度、节点或时间上限。
+        """
+        memo = {}
+
+        def state_for(side):
+            return self.sb if side == BLACK else self.sw
+
+        def wins_now(side):
+            """用当前真实状态表的成五点，并以临时落子核实连续五。"""
+            state = state_for(side)
+            found = []
+            for r in range(SIZE):
+                for c in range(SIZE):
+                    if board[r][c] != EMPTY or state[r][c] != 0:
+                        continue
+                    board[r][c] = side
+                    try:
+                        if any(self._line_count(board, r, c, side, dr, dc) >= 5
+                               for dr, dc in DIRECTIONS):
+                            found.append((r, c))
+                    finally:
+                        board[r][c] = EMPTY
+            return tuple(found)
+
+        def play(r, c, side, visit):
+            if board[r][c] != EMPTY:
+                return False
+            journal = {}
+            board[r][c] = side
+            try:
+                self.on_move(board, r, c, side, journal=journal, record_history=False)
+                return visit()
+            finally:
+                self.restore(journal)
+                board[r][c] = EMPTY
+
+        def solve_turn(side, required):
+            # 每次进入时，攻方上次唯一成五点已被堵住。防方只能靠刚落下的堵子
+            # 新增反四；有唯一反四则必须在同一格续冲，双成五点无法兼防。
+            if len(required) > 1:
+                return None
+            key = (tuple(map(tuple, board)), side)
+            if key in memo:
+                return memo[key]
+            opponent = 3 - side
+            state = state_for(side)
+            starts = required or ((r, c) for r in range(SIZE) for c in range(SIZE)
+                                  if board[r][c] == EMPTY and state[r][c] in FOUR_GRADES)
+            for r, c in starts:
+                if state[r][c] not in FOUR_GRADES:
+                    continue
+
+                def after_attack():
+                    # 若有待堵威胁，当前着已占其唯一成五点。攻方落子无法新增防方成五点。
+                    endpoints = self._five_points(board, r, c, side)
+                    if len(endpoints) != 1:
+                        return bool(endpoints)
+                    br, bc = endpoints[0]
+
+                    def after_block():
+                        counter = self._five_points(board, br, bc, opponent)
+                        return solve_turn(side, counter) is not None
+
+                    return play(br, bc, opponent, after_block)
+
+                if play(r, c, side, after_attack):
+                    memo[key] = (r, c)
+                    return memo[key]
+            memo[key] = None
+            return None
+
+        # ECD 之前已排除双方直接成五；独立调用时也保持相同优先级。
+        immediate = wins_now(player)
+        return immediate[0] if immediate else solve_turn(player, wins_now(3 - player))
+
+    @staticmethod
+    def _line_count(board, r, c, player, dr, dc):
+        """落子点所在方向的连续同色总数。"""
+        count = 1
+        for sign in (-1, 1):
+            rr, cc = r + sign * dr, c + sign * dc
+            while in_board(rr, cc) and board[rr][cc] == player:
+                count += 1
+                rr += sign * dr
+                cc += sign * dc
+        return count
+
     def _defense_fallback(self, board, player, reason):
         """无共同防点时保留合法败势落子；不将该兜底重新送入搜索树。"""
         other = self.sw if player == BLACK else self.sb
@@ -609,15 +901,9 @@ class Search:
     def _d34_is_defensible(self, board, r, c, player):
         """四三（d34）能否被对手的"反四"防住。
 
-        四三是三步杀：冲四逼应 → 活三转活四 → 补一端成五。它只逼得动对手一手，
-        所以判据就是那一手：模拟本手落子 → 求本手的成五点（对手必应点）→
-        看对手在该点能否成四（成五/活四/双眠四/四三 + A1 系单眠四）。
-        能成四即反四，先手易主，三步杀跑不过 → 该点降级，不再作为必杀候选。
-
-        边界：
-          - 成五点 ≥2（活四/双眠四）→ 对手一手堵不完 → 防不住，保持必杀；
-          - 只处理档位 3（d34）；live4(1)/d44(2) 是真两步杀，直接放行。
-        棋盘在 finally 恢复；状态表全程不写——表只描述棋型，不描述先手成败。"""
+        对手堵住唯一成五点时，反活四或双四直接夺先。反单冲四还有一手必应，
+        该应手能立即成五或再造两个成五点时，原进攻方仍能续杀。
+        棋盘在 finally 恢复，棋型状态表全程不写。"""
         my_state = self.sw if player == WHITE else self.sb
         if my_state[r][c] != 3:
             return False
@@ -626,19 +912,33 @@ class Search:
             five_pts = self._five_points(board, r, c, player)
             if len(five_pts) != 1:
                 return False
-            xr, xc = five_pts[0]        # 冲四的唯一成五点 = 对手必应点
-            return self._eval(board, xr, xc, 3 - player) in FOUR_GRADES
+            xr, xc = five_pts[0]
+            defender = 3 - player
+            grade = self._eval(board, xr, xc, defender)
+            if grade == 0:
+                return True
+            if grade not in FOUR_GRADES:
+                return False
+            board[xr][xc] = defender
+            try:
+                counter_points = self._five_points(board, xr, xc, defender)
+                if len(counter_points) != 1:
+                    return len(counter_points) > 1
+                rr, cc = counter_points[0]
+                return self._eval(board, rr, cc, player) not in (0, 1, 2)
+            finally:
+                board[xr][xc] = EMPTY
         finally:
             board[r][c] = EMPTY
 
     @staticmethod
-    def _five_points(board, r, c, player):
+    def _five_points(board, r, c, player, *, directions=DIRECTIONS):
         """(r,c) 已落 player 子后，能补成五的空点（= 本手"四"的成五点）。
 
         以 (r,c) 为基准枚举 4 个方向所有含它的 5 连窗口：窗口内 4 己方 + 1 空，
         该空位即成五点。返回去重列表；长度 ≥2 表示活四或双眠四（对手一手堵不完）。"""
         out = []
-        for dr, dc in DIRECTIONS:
+        for dr, dc in directions:
             for start in range(-4, 1):
                 cells = [(r + dr * (start + k), c + dc * (start + k)) for k in range(5)]
                 if any(not in_board(x, y) for x, y in cells):
@@ -698,6 +998,15 @@ class Search:
                     if 0 <= pr < SIZE and 0 <= pc < SIZE and board[pr][pc] == EMPTY:
                         pts[(pr, pc)] = end_w
                         priority.setdefault((pr, pc), 2)
+                if parent == 'LIVE3' and not rec['gap_location']:
+                    # 半活端只能留作活四的成五点。封住另一侧第二空也能阻止成活四。
+                    left, right = rec['l_edge'], rec['r_edge']
+                    for (d, t), (_, other), sign in ((left, right, -1), (right, left, 1)):
+                        if other == 3 and t in (1, 5):
+                            pr, pc = r + sign * (d + 1) * dr, c + sign * (d + 1) * dc
+                            if in_board(pr, pc) and board[pr][pc] == EMPTY:
+                                pts[(pr, pc)] = end_w
+                                priority.setdefault((pr, pc), 2)
                 # ② gap 提取：缝 = 两个 player 子之间的空位（xx_xx 的中间格）。
                 #    gap_location = 缝到基子的距离（0 = 无缝）。左右两侧都试，
                 #    验证缝两侧紧邻格都是 player 子才确认是真缝（兼容双缝拆分的记录）。
@@ -746,6 +1055,13 @@ class Search:
 
     # ---------- 子类排序键与评分 ----------
 
+    def _decision_subclass(self, board, r, c, player, grade):
+        if grade == 3 and self._d34_is_defensible(board, r, c, player):
+            # 受反四限制的活三按 B 计；原冲四仍计入普通候选及叶子估值。
+            levels = self._direction_levels[player][r * SIZE + c]
+            return 8 - sum(level in (3, 4) for level in levels)
+        return grade
+
     @staticmethod
     def _threat_score(subclass):
         """棋型基础分：查 TYPE_SCORE 表（a2/a1/b 系），未列返回 0。
@@ -758,11 +1074,18 @@ class Search:
         编号 13-16，b 数 = 16 - subclass（bbb=3 ... ccc=0）"""
         return (16 - subclass,)
 
-    @staticmethod
-    def _proximity(board, r, c, player):
+    def _proximity(self, board, r, c, player):
         """邻近度（单口径）：周围 2 格内 player 棋子的 距离衰减 × 方向价值 加权和。
         距离：紧贴(1格)×1.0、隔格(2格)×0.5；方向：同线可连×2.0、异线×0.5。
         值越大 = 该点越贴近己方棋群（布局连贯性）。"""
+        if (PROX_DIST_W == _DEFAULT_PROX_DIST_W and
+                PROX_DIR_W == _DEFAULT_PROX_DIR_W):
+            return self._proximity_tables[player][r * SIZE + c]
+        return self._proximity_scan(board, r, c, player)
+
+    @staticmethod
+    def _proximity_scan(board, r, c, player):
+        """独立逐格参考实现；默认配置查表，调参配置精确回退到此处。"""
         score = 0
         for dr in range(-2, 3):
             for dc in range(-2, 3):
@@ -794,17 +1117,26 @@ class Search:
         b = SUBCLASS_PARENT[self.sb[r][c]] == THREAT
         return DUAL_BONUS if (w and b) else 0.0
 
-    def _candidate_score(self, board, r, c, player, mode):
+    def _candidate_score(self, board, r, c, player, mode,
+                         decision_subclass=None, dual_score=None):
         """候选点综合分（无必杀时平滑加权，不暴力分档），标准化到满分 100：
         分 = (棋型分 + 邻近归一×30 + 攻防一体) / 260 × 100
         棋型分覆盖威胁(1)与潜力(2)（无必杀时布局点也可入选）。
         三参数平滑融合：威胁为主，邻近/攻防作为加分，避免"只有威胁定生死"的暴力分层。
+        decision_subclass 与 dual_score 可由普通初筛直接传入；None 表示旧调用
+        方未提供缓存值（0 是有效子类或分值）。默认邻近权重用表查询；仅参数
+        字典与独立默认副本相等时启用，原地调参会精确回退扫描。
         注：已回退"查表颜色与邻近视角分离"的修改（该修改导致引擎执黑时防守
         名额不足、黑白失衡、GA 参数寻优失效；原逻辑黑白均衡）。"""
         state = self.sw if player == WHITE else self.sb
-        type_score = TYPE_SCORE.get(state[r][c], 0.0)
+        if decision_subclass is None:
+            grade = self._decision_subclass(board, r, c, player, state[r][c])
+        else:
+            grade = decision_subclass
+        dual = (self._dual_score(board, r, c) if dual_score is None
+                else dual_score)
+        type_score = TYPE_SCORE.get(grade, 0.0)
         neighbor = (self._neighbor_score(board, r, c, player, mode) / NEIGHBOR_NORM) * W_NEIGHBOR
-        dual = self._dual_score(board, r, c)
         return (type_score + neighbor + dual) / SCORE_MAX * 100.0
 
     # ---------- 动态攻防配比 ----------
@@ -857,28 +1189,27 @@ class Search:
         """
         state = self.sb if player == BLACK else self.sw
         singles, compounds, covered = {}, {}, set()
-        for r in range(SIZE):
-            for c in range(SIZE):
-                grade = state[r][c]
-                if board[r][c] != EMPTY or grade not in GEAR_THREAT_POINTS:
-                    continue
-                levels = self._direction_levels[player][r*SIZE+c]
-                if grade in (0, 1):
-                    level, parent = (0, 'FIVE') if grade == 0 else (1, 'LIVE4')
-                    for axis, value in enumerate(levels):
-                        if value != level:
-                            continue
-                        for line in self._gear_line_support(board, r, c, player, axis, parent):
-                            if len(line[1]) == (4 if grade == 0 else 3):
-                                singles.setdefault((grade, line), set()).add((r, c))
-                else:
-                    parts = set()
-                    for axis, value in enumerate(levels):
-                        if value in (2, 3):
-                            parent = 'SLEEP4' if value == 2 else 'LIVE3'
-                            parts.update(self._gear_line_support(board, r, c, player, axis, parent))
-                    compounds[(grade, r, c)] = GEAR_THREAT_POINTS[grade]
-                    covered.update(parts)
+        for r, c in self._gear_candidate_points(board, player):
+            grade = state[r][c]
+            if grade not in GEAR_THREAT_POINTS:
+                continue
+            levels = self._direction_levels[player][r*SIZE+c]
+            if grade in (0, 1):
+                level, parent = (0, 'FIVE') if grade == 0 else (1, 'LIVE4')
+                for axis, value in enumerate(levels):
+                    if value != level:
+                        continue
+                    for line in self._gear_line_support(board, r, c, player, axis, parent):
+                        if len(line[1]) == (4 if grade == 0 else 3):
+                            singles.setdefault((grade, line), set()).add((r, c))
+            else:
+                parts = set()
+                for axis, value in enumerate(levels):
+                    if value in (2, 3, DIR_DOUBLE_FOUR):
+                        parent = 'LIVE3' if value == 3 else 'SLEEP4'
+                        parts.update(self._gear_line_support(board, r, c, player, axis, parent))
+                compounds[(grade, r, c)] = GEAR_THREAT_POINTS[grade]
+                covered.update(parts)
         events = dict(compounds)
         for (grade, line), points in singles.items():
             # 同一组四子有两个成五端点即已有活四，不参与档位进度。
@@ -898,147 +1229,17 @@ class Search:
     def _ordinary_gear(self, player):
         return self.gear[player] if GEAR_ENABLED else DEFAULT_GEAR
 
-    def _count_subclasses(self, board, state, ids):
-        """统计状态表中属于 ids 子类集合的空位点数。"""
-        cnt = 0
-        for r in range(SIZE):
-            for c in range(SIZE):
-                if board[r][c] == EMPTY and state[r][c] in ids:
-                    cnt += 1
-        return cnt
-
-    def _pressure_stats(self, board, player=WHITE):
-        """当前压力统计（按 player 视角）：
-        返回 (my_a1, my_a2, my_b, opp_a1, opp_a2, opp_b)，
-        只统计空位；0 级必杀不参与（上层已单独处理）。"""
-        my_state = self.sw if player == WHITE else self.sb
-        opp_state = self.sb if player == WHITE else self.sw
-        my_a1 = self._count_subclasses(board, my_state, A1_SUBCLASSES)
-        my_a2 = self._count_subclasses(board, my_state, A2_SUBCLASSES)
-        my_b = self._count_subclasses(board, my_state, B_SUBCLASSES)
-        opp_a1 = self._count_subclasses(board, opp_state, A1_SUBCLASSES)
-        opp_a2 = self._count_subclasses(board, opp_state, A2_SUBCLASSES)
-        opp_b = self._count_subclasses(board, opp_state, B_SUBCLASSES)
-        return my_a1, my_a2, my_b, opp_a1, opp_a2, opp_b
-
-    def _zero_momentum(self, player=WHITE):
-        """历史 0 级杀势动量：窗口内‘新出现杀势’事件数之差（按 player 视角）。"""
-        return (sum(self.zero_history[player]) - sum(self.zero_history[3 - player])) * GEAR_W_ZERO
-
-    def _record_zero_event(self, board, player):
-        """落子后记录：刚落子方是否新形成 0 级杀势。
-        同一杀势若连续存在于多步，只在第一次出现时记 1 次。"""
-        state = self.sb if player == BLACK else self.sw
-        has_kill = any(board[r][c] == EMPTY and SUBCLASS_PARENT[state[r][c]] == KILL
-                       for r in range(SIZE) for c in range(SIZE))
-        self.zero_history[player].append(int(has_kill and not self.zero_active[player]))
-        self.zero_history[player] = self.zero_history[player][-max(1, GEAR_ZERO_WINDOW):]
-        self.zero_active[player] = has_kill
-
-    def _target_gear(self, board, player=WHITE):
-        """纯计算目标攻防档位（不更新 self.gear，不滞回）。
-        用于深推上下文特征记录，避免污染真实档位状态。
-        返回 1-4；若 GEAR_ENABLED=False 返回 DEFAULT_GEAR。"""
-        if not GEAR_ENABLED:
-            return DEFAULT_GEAR
-
-        my_a1, my_a2, my_b, opp_a1, opp_a2, opp_b = self._pressure_stats(board, player)
-        if opp_a1 >= 2 and my_a1 == 0:
-            return 1
-        if my_a1 >= 2 and opp_a1 == 0:
-            return 4
-        if opp_a1 + opp_a2 >= 3 and my_a1 + my_a2 <= 1:
-            return 1
-        if my_a1 + my_a2 >= 3 and opp_a1 + opp_a2 <= 1:
-            return 4
-        my_pressure = my_a1 * GEAR_W_A1 + my_a2 * GEAR_W_A2 + my_b * GEAR_W_B
-        opp_pressure = opp_a1 * GEAR_W_A1 + opp_a2 * GEAR_W_A2 + opp_b * GEAR_W_B
-        score = (my_pressure - opp_pressure) + self._zero_momentum(player)
-        t1, t2, t3 = GEAR_THRESHOLDS
-        if score >= t1:
-            return 4
-        elif score >= t2:
-            return 3
-        elif score >= t3:
-            return 2
-        else:
-            return 1
-
-    def _choose_gear(self, board, player=WHITE):
-        """根据当前局势选择攻防档位（只应在双方都无 0 级时调用）。
-        规则：
-          1. 硬约束：对方双冲四且我方无冲四 → 1攻4防；我方双冲四且对方无 → 4攻1防。
-          2. 常规：score = 当前压力差 + 历史0级动量，按阈值映射四档。
-          3. 滞回：每次最多升/降一档，避免临界抖动。
-        player 指定视角（WHITE/BLACK），机机对战可让黑白都用动态配比。
-        返回档位 1-4。"""
-        if not GEAR_ENABLED:
-            self.gear[player] = DEFAULT_GEAR
-            return self.gear[player]
-
-        my_a1, my_a2, my_b, opp_a1, opp_a2, opp_b = self._pressure_stats(board, player)
-
-        # 硬约束（优先级最高，直接生效不等待滞回）
-        if opp_a1 >= 2 and my_a1 == 0:
-            self.gear[player] = 1
-            return self.gear[player]
-        if my_a1 >= 2 and opp_a1 == 0:
-            self.gear[player] = 4
-            return self.gear[player]
-        if opp_a1 + opp_a2 >= 3 and my_a1 + my_a2 <= 1:
-            self.gear[player] = 1
-            return self.gear[player]
-        if my_a1 + my_a2 >= 3 and opp_a1 + opp_a2 <= 1:
-            self.gear[player] = 4
-            return self.gear[player]
-
-        my_pressure = my_a1 * GEAR_W_A1 + my_a2 * GEAR_W_A2 + my_b * GEAR_W_B
-        opp_pressure = opp_a1 * GEAR_W_A1 + opp_a2 * GEAR_W_A2 + opp_b * GEAR_W_B
-        score = (my_pressure - opp_pressure) + self._zero_momentum(player)
-        t1, t2, t3 = GEAR_THRESHOLDS
-        if score >= t1:
-            target = 4
-        elif score >= t2:
-            target = 3
-        elif score >= t3:
-            target = 2
-        else:
-            target = 1
-
-        # 常规路径滞回：最多一次调一档（只影响当前 player 的档位）
-        if target > self.gear[player]:
-            self.gear[player] = min(4, self.gear[player] + 1)
-        elif target < self.gear[player]:
-            self.gear[player] = max(1, self.gear[player] - 1)
-        return self.gear[player]
-
     # ---------- 候选等效去重（对称点/同型点合并，防止同类型点占满名额） ----------
 
     def _board_symmetries(self, board):
         """返回保持当前局面不变的 D4 变换列表（恒等+3旋转+4镜像）。
-        局面在某变换 f 下不变 → 互为 f 镜像的两个候选点完全等效。"""
-        n = SIZE
-        def ident(r, c): return (r, c)
-        def rot90(r, c): return (c, n - 1 - r)
-        def rot180(r, c): return (n - 1 - r, n - 1 - c)
-        def rot270(r, c): return (n - 1 - c, r)
-        def mir_h(r, c): return (n - 1 - r, c)
-        def mir_v(r, c): return (r, n - 1 - c)
-        def mir_d1(r, c): return (c, r)
-        def mir_d2(r, c): return (n - 1 - c, n - 1 - r)
-        syms = []
-        for f in (ident, rot90, rot180, rot270, mir_h, mir_v, mir_d1, mir_d2):
-            ok = True
-            for r in range(n):
-                for c in range(n):
-                    rr, cc = f(r, c)
-                    if board[r][c] != board[rr][cc]:
-                        ok = False
-                        break
-                if not ok:
-                    break
-            if ok:
-                syms.append(f)
+        局面在某变换 f 下不变 → 互为 f 镜像的两个候选点完全等效。
+        board须与当前Search状态同步；该热路径直接读取增量不匹配计数。"""
+        syms = [ident]
+        slots = (0, 1, 0, 2, 3, 4, 5)
+        for transform, slot in zip(_SYMMETRY_TRANSFORMS[1:], slots):
+            if self._symmetry_mismatches[slot] == 0:
+                syms.append(transform)
         return syms
 
     def _pattern_sig(self, board, r, c, player):
@@ -1065,53 +1266,59 @@ class Search:
             return ('sym', orbit)
         return ('pat', self._pattern_sig(board, r, c, player))
 
+    def _cached_dedup_sig(self, board, syms, r, c, player, cache):
+        """仅复用同一轮、同一盘面的同点同色签名，不记录是否已入选。"""
+        if cache is None:
+            return self._dedup_sig(board, syms, r, c, player)
+        key = (r, c, player)
+        if key not in cache:
+            cache[key] = self._dedup_sig(board, syms, r, c, player)
+        return cache[key]
+
     def _ordinary_candidates(self, board, player=WHITE, with_score=False):
         """普通候选D：原生初选、局部潜力和合榜精筛，根层/递归最多4点。"""
         from .ordinary_selector import select_candidates
         points = select_candidates(self, board, player)
         return points if with_score else [point[:2] for point in points]
 
-    def _fallback(self, board, gear=None, player=WHITE, with_score=False):
-        """兜底候选（无必杀时）：默认 3 攻 + 2 防 = 5 个点，保证不重复。
-        传入 gear 时按档位取 (攻, 防) 配比；gear=None 保持固定 3攻2防。
-        此接口保留原生评分和去重，供D的第一阶段初选复用。
+    def _fallback_by_count(self, board, attack_n, defend_n, player=WHITE, with_score=False,
+                           *, prescored=None, symmetries=None, dedup_cache=None):
+        """按明确攻防名额生成候选；签名字典仅由同盘面的普通精筛传入。
 
-        player 指定“进攻方”视角：
-          - WHITE：白攻 TopN + 黑防 TopM（AI 执白的第一层候选）
-          - BLACK：黑攻 TopN + 白防 TopM（深推中黑方应手，对称）
-        候选池 = 双方状态表中 威胁(1) ∪ 潜力(2) 的点。
-        排序键 = 综合分（棋型+邻近+攻防一体），平滑加权。
-        with_score=True 时返回 [(r, c, score)]——分数即 _candidate_score
-        0~100 综合分，供温度银行按候选质量分配推演深度（原实现只用于
-        排序挑选、返回时丢弃，深推展开被硬编码 60，强弱点推得一样浅）。"""
-        attack_n, defend_n = GEAR_PROFILE[DEFAULT_GEAR if gear is None else gear]
-        return self._fallback_by_count(board, attack_n, defend_n, player, with_score)
-
-    def _fallback_by_count(self, board, attack_n, defend_n, player=WHITE, with_score=False):
-        """按明确攻防名额生成候选；共用原评分、去重、顺序和权重语义。"""
-        syms = self._board_symmetries(board)
+        独立调用无需传字典，评分、去重、顺序和权重语义不变。
+        """
+        syms = self._board_symmetries(board) if symmetries is None else symmetries
         def top_pts(state, player, n, mode, exclude=()):
             if n <= 0:
                 return []
-            pts = [(r, c) for r in range(SIZE) for c in range(SIZE)
-                   if board[r][c] == EMPTY and (r, c) not in exclude
-                   and SUBCLASS_PARENT[state[r][c]] in (THREAT, POTEN)]
-            def score(p):
-                # 攻防一体点优先用 dual；否则按列表语义取 attack/defend。
-                m = 'dual' if self._dual_score(board, p[0], p[1]) > 0 else mode
-                return self._candidate_score(board, p[0], p[1], player, m)
-            pts.sort(key=score, reverse=True)
+            if prescored is not None:
+                # 本轮分数字典按降序插入，同分维持行优先。降级四三只参与精筛，
+                # 原生五档仍按原始子类过滤，防守侧还要排除已选进攻点。
+                ranked = prescored[player].items()
+            else:
+                ranked = []
+                for r in range(SIZE):
+                    for c in range(SIZE):
+                        if (board[r][c] != EMPTY or (r, c) in exclude
+                                or SUBCLASS_PARENT[state[r][c]] not in (THREAT, POTEN)):
+                            continue
+                        m = 'dual' if self._dual_score(board, r, c) > 0 else mode
+                        ranked.append(((r, c), self._candidate_score(board, r, c, player, m)))
+                ranked.sort(key=lambda item: item[1], reverse=True)
             # 等效去重：对称轨道（严格）/棋型签名（近似），每类取最高分代表，
             # 防止同类型点（对称镜像/同棋型近邻）占满名额、漏掉其他类型。
             chosen = []
             seen = set()
-            for p in pts:
-                sig = self._dedup_sig(board, syms, p[0], p[1], player)
+            for p, score in ranked:
+                if prescored is not None and (p in exclude or
+                        SUBCLASS_PARENT[state[p[0]][p[1]]] not in (THREAT, POTEN)):
+                    continue
+                sig = self._cached_dedup_sig(board, syms, *p, player, dedup_cache)
                 if sig in seen:
                     continue
                 seen.add(sig)
                 if with_score:
-                    chosen.append((p[0], p[1], score(p)))
+                    chosen.append((p[0], p[1], score))
                 else:
                     chosen.append(p)
                 if len(chosen) >= n:

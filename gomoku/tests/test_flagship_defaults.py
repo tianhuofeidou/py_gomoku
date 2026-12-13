@@ -37,7 +37,7 @@ class FlagshipDefaultsTests(unittest.TestCase):
         tree = ast.parse(source)
         constants = [node.value for node in ast.walk(tree)
                      if isinstance(node, ast.Constant) and isinstance(node.value, str)]
-        self.assertIn('AI：旗舰', constants)
+        self.assertIn('棋逢小鲸（旗舰）', constants)  # 内置对手在选择框中的名称。
         for name in ('轻快', '标准', '认真', '约 0.3s/手'):
             self.assertNotIn(name, constants)
         names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}

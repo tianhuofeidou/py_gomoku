@@ -15,7 +15,7 @@
     python -m gomoku.tools.review --json <对战台导出的 json> [--side a] [--t0 160]
 
 `--side a` 表示复盘对战台里 `--black` 指定的那个引擎（B 为对手）；
-`--t0` 可压低温度加速（默认沿用引擎默认档 160，与实战一致）。
+`--t0` 可压低温度加速（默认使用引擎冷温配置，续温独立）。
 """
 import argparse
 import json
@@ -86,14 +86,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='棋谱复盘：定位败着')
     ap.add_argument('--json', required=True, help='对战台导出的 JSON（含 games[].moves）')
     ap.add_argument('--side', default='a', choices=('a', 'b'), help='复盘哪一方（a=--black 引擎）')
-    ap.add_argument('--t0', type=float, default=None, help='覆盖 DeepSearch.T0（默认沿用引擎默认档）')
+    ap.add_argument('--t0', type=float, default=None, help='覆盖开局和中途冷温，续温独立')
     ap.add_argument('--start-ply', type=int, default=6, help='从第几手开始复盘（跳过开局）')
     ap.add_argument('--summary', action='store_true', help='只打跨局汇总（每局明细不打）')
     args = ap.parse_args(argv)
 
     if args.t0 is not None:
-        from gomoku.core.deep_search import DeepSearch
-        DeepSearch.T0 = float(args.t0)
+        DeepSearch.T0 = DeepSearch.OPENING_COLD_T0 = DeepSearch.MIDDLE_COLD_T0 = args.t0
 
     with open(args.json, encoding='utf-8') as f:
         data = json.load(f)

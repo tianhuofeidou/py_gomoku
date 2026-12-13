@@ -31,6 +31,60 @@ def build(moves):
 
 
 class GearProgressTests(unittest.TestCase):
+    def test_bitmap_threat_scan_matches_full_board_reference_each_move(self):
+        moves = ([(7, c, BLACK) for c in (5, 6, 7, 8)] + [(7, 4, WHITE)]
+                 + [(3, c, WHITE) for c in (3, 4, 5)]
+                 + [(12, 12, BLACK), (2, 12, WHITE)])
+        board, indexed = build([])
+        reference_board, reference = build([])
+
+        def full_board_points(current_board, player):
+            return [(r, c) for r in range(len(current_board))
+                    for c in range(len(current_board[r])) if not current_board[r][c]]
+
+        with patch.object(reference, '_gear_candidate_points', side_effect=full_board_points):
+            for r, c, player in moves:
+                for side in (BLACK, WHITE):
+                    self.assertEqual(indexed._gear_threats(board, side),
+                                     reference._gear_threats(reference_board, side))
+                board[r][c] = reference_board[r][c] = player
+                indexed.on_move(board, r, c, player, record_history=False)
+                reference.on_move(reference_board, r, c, player, record_history=False)
+                for side in (BLACK, WHITE):
+                    self.assertEqual(indexed._gear_threats(board, side),
+                                     reference._gear_threats(reference_board, side))
+                self.assertEqual(indexed._gear_active, reference._gear_active)
+                self.assertEqual(indexed.gear_progress, reference.gear_progress)
+                self.assertEqual(indexed.gear, reference.gear)
+
+            for pos, search in ((board, indexed), (reference_board, reference)):
+                search.rebuild_all(pos)
+            def compare():
+                for side in (BLACK, WHITE):
+                    self.assertEqual(indexed._gear_threats(board, side),
+                                     reference._gear_threats(reference_board, side))
+                self.assertEqual(indexed._gear_active, reference._gear_active)
+                self.assertEqual(indexed.gear_progress, reference.gear_progress)
+                self.assertEqual(indexed.gear, reference.gear)
+            compare()
+            # 分别占掉白方活三的两端，再模拟下一手，逐层回到同一父局面。
+            for end in (2, 6):
+                stack = []
+                for r, c, player in ((3, end, BLACK), (7, 9, WHITE)):
+                    pair = []
+                    for pos, search in ((board, indexed), (reference_board, reference)):
+                        journal = {}
+                        pos[r][c] = player
+                        search.on_move(pos, r, c, player, journal=journal, record_history=False)
+                        pair.append((search, pos, journal))
+                    stack.append((r, c, pair))
+                    compare()
+                for r, c, pair in reversed(stack):
+                    for search, pos, journal in pair:
+                        search.restore(journal)
+                        pos[r][c] = 0
+                    compare()
+
     def test_values_and_each_shape_without_component_double_count(self):
         self.assertEqual(GEAR_THREAT_POINTS, {0: 30, 1: 40, 2: 100, 3: 80, 4: 60})
         for name, (moves, expected) in SHAPES.items():
@@ -104,18 +158,22 @@ class GearProgressTests(unittest.TestCase):
         search.restore(first)
         board[7][8] = 0
         for key in ('sb', 'sw', '_direction_levels', 'gear', 'gear_progress', '_gear_active',
-                    'zero_history', 'zero_active'):
+                    '_position_bits', '_symmetry_mismatches'):
             self.assertEqual(search.__dict__[key], before[key], key)
 
     def test_all_five_quotas_both_sides(self):
         board, search = build([])
+        symmetries = search._board_symmetries(board)
+        reused = dict(prescored={BLACK: {}, WHITE: {}}, symmetries=symmetries,
+                      dedup_cache={})
         for gear, quota in ORDINARY_GEAR_PROFILE.items():
             search.gear = {BLACK: gear, WHITE: 6-gear}
-            with patch.object(search, '_fallback_by_count', return_value=[]) as fallback:
+            with patch.object(search, '_fallback_by_count', return_value=[]) as fallback, \
+                    patch.object(search, '_board_symmetries', return_value=symmetries):
                 search._ordinary_candidates(board, BLACK, True)
-                fallback.assert_called_with(board, *quota, BLACK, True)
+                fallback.assert_called_with(board, *quota, BLACK, True, **reused)
                 search._ordinary_candidates(board, WHITE, True)
-                fallback.assert_called_with(board, *ORDINARY_GEAR_PROFILE[6-gear], WHITE, True)
+                fallback.assert_called_with(board, *ORDINARY_GEAR_PROFILE[6-gear], WHITE, True, **reused)
 
     def test_zero_quota_really_has_no_points(self):
         board, search = build([(6, 6, BLACK), (8, 7, WHITE), (7, 9, BLACK), (9, 8, WHITE)])

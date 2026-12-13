@@ -49,7 +49,7 @@ class Game:
         self.human_player = human_player   # 1/2，谁是人类（先手恒黑）
         self.engine = engine
         self.mode = mode              # 'ai' | 'pvp' | 'vs'
-        self.ai_mode = ai_mode        # 'engine' | 'llm'
+        self.ai_mode = ai_mode        # 'engine' | 'llm' | 'external'
         self.started_at = None
         self.history = []
         self.experience = [0, 0, 0, 0]
@@ -157,8 +157,9 @@ class Game:
         if self.archived and self.history:
             entry = self.history[-1]
             if entry['moves'] == self.moves and entry['winner'] == self.winner:
-                from gomoku import memory
-                memory.rollback_result(entry.get('memoryReceipt'), entry)
+                if entry.get('aiMode') != 'external':
+                    from gomoku import memory
+                    memory.rollback_result(entry.get('memoryReceipt'), entry)
                 # 撤销败局库收录：只删这一条来源，同棋谱的其它失败记录不受影响。
                 src_id = entry.get('lossBookSourceId')
                 if src_id:
@@ -272,18 +273,19 @@ class Game:
         self.archived = True
         # 记账闭环：胜负写入全局记忆（memo 里再 import，避免循环依赖）
         receipt = None
-        try:
-            from gomoku import memory
-            receipt = memory.record_result(self)
-        except Exception:
-            pass
+        if self.ai_mode != 'external':
+            try:
+                from gomoku import memory
+                receipt = memory.record_result(self)
+            except Exception:
+                pass
         # 败局回归库：AI 失败时自动收录，记录来源 id 供悔棋撤销。
         # 失败必须可见——不能把收录异常咽掉。
         loss_book_source = None
         loss_book_error = None
         try:
             from gomoku import loss_book
-            if self.mode == 'ai' and self.winner in (BLACK, WHITE) \
+            if self.mode == 'ai' and self.ai_mode != 'external' and self.winner in (BLACK, WHITE) \
                     and self.winner == self.human_player_():
                 case, _is_new = loss_book.add_case(
                     self.moves, self.ai_player(), winner=self.winner,
@@ -301,6 +303,7 @@ class Game:
             'humanPlayer': self.human_player,
             'engine': self.engine,
             'mode': self.mode or 'ai',
+            'aiMode': self.ai_mode,
             'startedAt': self.started_at,
             'endedAt': int(time.time() * 1000),
             'memoryReceipt': receipt,

@@ -288,7 +288,7 @@ def _seed_global_memory_from_games():
         if not g or not getattr(g, 'history', None):
             continue
         for h in g.history:
-            if not h or h.get('winner') is None:
+            if not h or h.get('winner') is None or h.get('aiMode') == 'external':
                 continue
             # 按该局的人方记录归属（与 record_result 一致）：
             # 人执白、AI 执黑时，白方获胜是 AI 败，不能按颜色写死成胜。
@@ -523,7 +523,7 @@ def memory_hint(g):
 # 统计历史棋谱（goodLines/badLines）中 AI 落点，8 对称归一化后：
 #   赢谱出现过的点 → 候选加分（重复好运）
 #   败谱出现过的点 → 候选减分（不重蹈覆辙）
-# engine.analyze_turn 的 fallback 候选打分时叠加该修正。
+# 历史兼容查询接口保留；正式引擎选棋不再读取或应用该修正。
 
 MEM_W_WIN = 2.0     # 胜谱落点单次加分
 MEM_W_LOSE = -3.0   # 败谱落点单次减分（教训权重大于经验）

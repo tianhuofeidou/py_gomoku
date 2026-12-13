@@ -25,8 +25,6 @@ GROUPS = {
                       for side in ('my', 'opp'))
               + ('distance_1', 'distance_2', 'direction_line', 'direction_other',
                  'neighbor', 'dual_bonus')),
-    'gear': ('gear_a1', 'gear_a2', 'gear_b', 'gear_zero', 'gear_window',
-             'threshold_0', 'threshold_1', 'threshold_2'),
     'search': ('dt_m', 'dt_pow', 'dt_n', 'prune'),
 }
 LEAF_KEYS = GROUPS['leaf']
@@ -42,11 +40,8 @@ def defaults():
     p.update(distance_1=S.PROX_DIST_W[1], distance_2=S.PROX_DIST_W[2],
              direction_line=S.PROX_DIR_W['line'], direction_other=S.PROX_DIR_W['other'],
              neighbor=S.W_NEIGHBOR, dual_bonus=S.DUAL_BONUS,
-             gear_a1=S.GEAR_W_A1, gear_a2=S.GEAR_W_A2, gear_b=S.GEAR_W_B,
-             gear_zero=S.GEAR_W_ZERO, gear_window=S.GEAR_ZERO_WINDOW,
              dt_m=DeepSearch.DT_M, dt_pow=DeepSearch.DT_POW,
              dt_n=DeepSearch.DT_N, prune=DeepSearch.PRUNE_W)
-    p.update({f'threshold_{i}': v for i, v in enumerate(S.GEAR_THRESHOLDS)})
     return p
 
 
@@ -56,10 +51,6 @@ def digest(value):
 
 
 def bounds(base, key):
-    if key == 'gear_window':
-        return 2, 30
-    if key.startswith('threshold_'):
-        return -12.0, 12.0
     if key == 'prune':
         return 0.005, 0.08
     if key == 'dt_pow':
@@ -80,12 +71,9 @@ def project(params, base):
             raise ValueError(f'参数不是有限数值: {k}')
         low, high = bounds(base, k)
         p[k] = min(high, max(low, float(v)))
-    p['gear_window'] = int(round(p['gear_window']))
     ordered = [tuple(f'{side}_{i}' for i in range(start, start + 4))
                for side in ('my', 'opp') for start in (0, 4, 8)]
     ordered += [tuple(f'type_{i}' for i in range(start, start + 4)) for start in (5, 9, 13)]
-    ordered += [('gear_a1', 'gear_a2', 'gear_b'),
-                ('threshold_0', 'threshold_1', 'threshold_2')]
     for keys in ordered:
         # 各字段的原始界限也按相同方向递减；投影后仍满足界限。
         for k, v in zip(keys, sorted((p[k] for k in keys), reverse=True)):
@@ -131,10 +119,7 @@ def parameter_scope(params, t0=80):
                     for m in ('attack', 'defend', 'dual')},
         PROX_DIST_W={i: params[f'distance_{i}'] for i in (1, 2)},
         PROX_DIR_W={d: params[f'direction_{d}'] for d in ('line', 'other')},
-        W_NEIGHBOR=params['neighbor'], DUAL_BONUS=params['dual_bonus'],
-        GEAR_W_A1=params['gear_a1'], GEAR_W_A2=params['gear_a2'], GEAR_W_B=params['gear_b'],
-        GEAR_W_ZERO=params['gear_zero'], GEAR_ZERO_WINDOW=int(params['gear_window']),
-        GEAR_THRESHOLDS=tuple(params[f'threshold_{i}'] for i in range(3)))
+        W_NEIGHBOR=params['neighbor'], DUAL_BONUS=params['dual_bonus'])
     search_values['SCORE_MAX'] = max(search_values['TYPE_SCORE'].values()) + params['neighbor'] + params['dual_bonus']
     deep_values = dict(
         MY_SUB_VALUE=(0.0,) * 5 + tuple(params[f'my_{i}'] for i in range(12)) + (0.0,),
@@ -206,6 +191,8 @@ def flatten(value):
 
 class RecordingSearch(DeepSearch):
     """记录器只在离线工具中启用；超限进程的引擎实例直接丢弃，不再复用。"""
+    _local_batch_tree = True
+
     def __init__(self, search, record=False, node_limit=50000):
         super().__init__(search)
         self.record = record
@@ -223,27 +210,13 @@ class RecordingSearch(DeepSearch):
         self.leaves += 1
         return super()._leaf_score_impl(board, branch, status, player, ctx_branch)
 
-    def _stale_result_score(self, board, player):
-        # 战术预算截断会直接调用静态评分，不能只记录status=stale的叶子入口。
-        # 在同一原生评分调用点附加表达式，普通叶子与一层探针均保留真实视角。
-        value = super()._stale_result_score(board, player)
+    def _ordinary_leaf_score(self, base_diff, tempo, my_counts, opp_counts):
+        # 正式普通叶子和战术探针中的普通静态局面共用增量计数与先手分。
+        value = super()._ordinary_leaf_score(base_diff, tempo, my_counts, opp_counts)
         if not self.record:
             return value
-        my = self.search.sb if player == 1 else self.search.sw
-        opp = self.search.sw if player == 1 else self.search.sb
-        mt, _, ot, _ = self._scan_leaf_tables(board, my, opp)
-        if mt or ot:
-            return value  # 战术叶子恒值，不拟合。
-        counts = [0] * 24
-        for r in range(15):
-            for c in range(15):
-                if board[r][c] == 0:
-                    for offset, state in ((0, my), (12, opp)):
-                        v = state[r][c]
-                        if 5 <= v <= 16:
-                            counts[offset + v - 5] += 1
-        coef = self.GEAR_OPP_COEF[self.search._target_gear(board, player)]
-        return Expression(value, ('leaf', tuple(counts) + (coef,)))
+        # 索引24仍是旧倍率；索引25是固定先手分，不随拟合参数变化。
+        return Expression(value, ('leaf', my_counts + opp_counts + (1.0, tempo)))
 
 
 def replay_row(row, params, gradient=False):
@@ -254,6 +227,7 @@ def replay_row(row, params, gradient=False):
         coef = feature[24]
         diff = sum(theta[i] * feature[i] for i in range(12))
         diff -= coef * sum(theta[i] * feature[i] for i in range(12, 24))
+        diff += feature[25] if len(feature) > 25 else 0.0
         x = abs(diff)
         r, scale = DeepSearch.LEAF_TAX_R, DeepSearch.LEAF_TAX_S
         exp = math.exp(-x / scale)
@@ -290,21 +264,16 @@ def search_position(position, params, t0=80, node_limit=50000, record=True):
         ds = RecordingSearch(engine.search, record=record, node_limit=node_limit)
         engine.deep_search = ds
         board = empty_board()
-        for r, c, player in position['moves']:
-            reason, points = engine.search.tactical_candidates(board, player)
-            # 实际每手只在普通候选路径选择档位；重放同样的历史状态转移，不深搜旧手。
-            if not reason and engine._opening_candidates(board, player, (reason, points)) is None:
-                engine.search._choose_gear(board, player)
+        engine.reset(position['moves'])
+        for r, c, player in engine.moves:
             board[r][c] = player
-            engine.on_move(board, r, c, player)
         before_board = copy.deepcopy(board)
         before_search = _restore_snapshot(engine, board)
         start = time.perf_counter()
         result = engine.analyze_turn(board, position['player'], complete_scores=record)
         elapsed = time.perf_counter() - start
-        # analyze_turn 允许更新根档位，模拟搜索不能污染其他状态。
+        # 五档只随落子推进，分析结束后档位、积分与活跃威胁都应恢复。
         after = _restore_snapshot(engine, board)
-        before_search[1]['gear'] = copy.deepcopy(after[1]['gear'])
         if after != before_search or board != before_board:
             raise AssertionError('深推未恢复棋盘、状态表或真实历史')
         rows = []
@@ -380,10 +349,5 @@ def perturb(params, base, group, seed):
     rng = random.Random(seed)
     p = dict(params)
     for k in rng.sample(GROUPS[group], min(3, len(GROUPS[group]))):
-        if k.startswith('threshold_'):
-            p[k] += rng.gauss(0, .8)
-        elif k == 'gear_window':
-            p[k] += rng.choice((-2, -1, 1, 2))
-        else:
-            p[k] *= math.exp(rng.gauss(0, .16))
+        p[k] *= math.exp(rng.gauss(0, .16))
     return project(p, base)

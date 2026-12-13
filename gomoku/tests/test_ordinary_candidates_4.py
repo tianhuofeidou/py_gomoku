@@ -135,8 +135,9 @@ class OrdinaryCandidatesFourTest(unittest.TestCase):
 
         def snapshot():
             return copy.deepcopy((board, engine.moves, search.sb, search.sw,
-                                  search._direction_levels, search.zero_history,
-                                  search.zero_active, search.gear,
+                                   search._direction_levels, search._position_bits,
+                                   search._proximity_tables,
+                                   search._symmetry_mismatches, search.gear,
                                   search.gear_progress, search._gear_active))
 
         before = snapshot()

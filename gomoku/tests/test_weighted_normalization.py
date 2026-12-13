@@ -48,7 +48,7 @@ class WeightedNormalizationTest(unittest.TestCase):
                         engine.on_move(board, r, c, player)
                     before = copy.deepcopy((board, engine.moves, engine.search.sb, engine.search.sw,
                         engine.search._direction_levels, engine.search.gear,
-                        engine.search.zero_history, engine.search.zero_active))
+                        engine.search.gear_progress, engine.search._gear_active))
                     leaves = capture_leaves(engine.deep_search)
                     result = engine.analyze_turn(board, defender, complete_scores=complete)
                     # 固定2攻2防及新终止政策会改变最优点；此处验证归一性质，
@@ -76,7 +76,7 @@ class WeightedNormalizationTest(unittest.TestCase):
                             self.assertLessEqual(row['score'], upper)
                     self.assertEqual((board, engine.moves, engine.search.sb, engine.search.sw,
                         engine.search._direction_levels, engine.search.gear,
-                        engine.search.zero_history, engine.search.zero_active), before)
+                        engine.search.gear_progress, engine.search._gear_active), before)
                     self.assertIsNone(engine.deep_search._root_pass)
 
 

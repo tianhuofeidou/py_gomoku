@@ -52,7 +52,7 @@ class UnlimitedTacticalDefaultsTest(unittest.TestCase):
             def candidates(b,p,n=5,plies=0):
                 return [(*point,w) for point,w in tactical(b,p)[1].items()]
             s=e.search
-            before=copy.deepcopy((board,e.moves,s.sb,s.sw,s.zero_history,s.zero_active,s._direction_levels,s.gear))
+            before=copy.deepcopy((board,e.moves,s.sb,s.sw,s.gear_progress,s._gear_active,s._direction_levels,s.gear))
             with patch.object(d,'_tactical_result',side_effect=tactical), \
                  patch.object(d,'_candidate_points',side_effect=candidates), \
                  patch.object(d,'_check_win',side_effect=lambda b,*args:count(b)==12):
@@ -60,7 +60,7 @@ class UnlimitedTacticalDefaultsTest(unittest.TestCase):
             self.assertEqual(len(steps),12)
             self.assertTrue(all(step['cost']==0. and step['extension_state']==(0,0,0) for step in steps))
             self.assertEqual((rows[0]['state'],rows[0]['score']),(-1,-1000.))
-            self.assertEqual((board,e.moves,s.sb,s.sw,s.zero_history,s.zero_active,s._direction_levels,s.gear),before)
+            self.assertEqual((board,e.moves,s.sb,s.sw,s.gear_progress,s._gear_active,s._direction_levels,s.gear),before)
 
 
 if __name__=='__main__':

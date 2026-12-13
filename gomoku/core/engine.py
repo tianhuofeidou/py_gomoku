@@ -118,18 +118,23 @@ class Engine:
                 stats[parent].append((r, c, SUBCLASS_NAMES[state[r][c]]))
         return stats
 
-    def _rank_search(self, board, points, player, complete_scores):
+    def _rank_search(self, board, points, player, complete_scores, *, proven_vcf=False):
         """正式开局160、中途120；显式实验可覆盖二者，续温仍由cached_turn处理。"""
         d = self.deep_search
         middle = self._loaded_position or player in self._searched_sides
         d.last_temperature_kind = 'middle_cold' if middle else 'opening_cold'
         d._cold_temperature = d.MIDDLE_COLD_T0 if middle else d.OPENING_COLD_T0
-        self._searched_sides.add(player)
         try:
-            return (d.rank_candidates(board, points, player, complete_scores=True)
-                    if complete_scores else d.rank_candidates(board, points, player))
+            if proven_vcf:
+                # 仅本次真实根可使用这个证明，避免深推再次穷举。
+                d._root_vcf = (d._position_key(board), player, next(iter(points)))
+            ranked = (d.rank_candidates(board, points, player, complete_scores=True)
+                      if complete_scores else d.rank_candidates(board, points, player))
         finally:
             d._cold_temperature = None
+            d._root_vcf = None
+        self._searched_sides.add(player)
+        return ranked
 
     def analyze_turn(self, board, player, *, complete_scores=False):
         """轮到 player 时的完整分析，输出 4 部分（agent 决策界面）：
@@ -148,7 +153,7 @@ class Engine:
              direct → 仅实际成五直接结束，硬胜+1000；
              searched → 硬态±1000定分并允许早停，其他候选保留原加权估分。
         """
-        self.opening_source = None
+        self.opening_source = self.opening_detail = None
         # 本次结果刷新前先清空旧报告；成五直取不能残留上一手汇总。
         self.deep_search.root_contribution_report = None
         # 成五直取不会进入rank_candidates，也要清掉上一手的叶子统计。
@@ -160,8 +165,14 @@ class Engine:
             'part1_opp_threat': self._threat_stats(board, opp_state),
             'part2_my_threat': self._threat_stats(board, my_state),
         }
-        # 命中已搜索节点时，候选和中间边直接继承；只有叶子允许生成新候选。
-        cached = self.deep_search.cached_turn(board, player)
+        reason, tactical = self.search.tactical_candidates(board, player, root=True)
+        opening = self._opening_candidates(board, player, (reason, tactical))
+        book_move = self.opening_book.lookup(board, player) if not reason and not opening else None
+        # 谱着及补入的谱候选先约束本轮根边，其余回合可沿用旧树。
+        cached = (self.deep_search.cached_turn(board, player)
+                  if (not opening and book_move is None
+                      and reason not in ('my-five', 'opp-five', 'my-vcf-proof')
+                      and (not reason or tactical)) else None)
         if cached is not None:
             self._searched_sides.add(player)
             self.deep_search.last_temperature_kind = 'continuation'
@@ -174,7 +185,6 @@ class Engine:
                 'type': 'searched', 'move': (best['r'], best['c']) if best else None,
                 'ranked': ranked}
             return result
-        reason, tactical = self.search.tactical_candidates(board, player)
         if reason in ('opp-vcf', 'opp-d33') and not tactical:
             ranked = self.deep_search._no_defense_turn(board, player, reason)
             self._searched_sides.add(player)
@@ -184,15 +194,20 @@ class Engine:
             result['part4_result'] = {'type': 'searched',
                 'move': (best['r'], best['c']) if best else None, 'ranked': ranked}
             return result
-        opening = self._opening_candidates(board, player, (reason, tactical))
         if opening:
             move = opening[0]
             result['part3_candidates'] = {
                 'type': 'direct', 'reason': 'opening-' + self.opening_source, 'points': opening}
             mode = 'dual' if self.search._dual_score(board, *move) > 0 else 'attack'
             weight = min(max(float(self.search._candidate_score(board, *move, player, mode)), 1.0), 100.0)
-            # 保留谱点综合分；普通扣温在深推中独立读取落子方纯棋型分。
-            ranked = self._rank_search(board, {move: weight}, player, complete_scores)
+            # 保留谱点综合分；普通扣温在深推中独立读取双方纯棋型分的较大值。
+            cached = self.deep_search.cached_turn(board, player, required_roots=((*move, player, weight),))
+            if cached is None:
+                ranked = self._rank_search(board, {move: weight}, player, complete_scores)
+            else:
+                self._searched_sides.add(player)
+                self.deep_search.last_temperature_kind = 'continuation'
+                ranked = cached[2]
             result['part4_result'] = {
                 'type': 'searched', 'move': move, 'ranked': ranked,
             }
@@ -207,24 +222,21 @@ class Engine:
             # 模拟层与真实层共用档位政策，缓存节点沿用旧边而不重新取点。
             # fallback 候选带 _candidate_score 真实分（dict 形态），
             # 综合分用于排序和路线质量，普通扣温不包含邻近/经验加分。
-            # 叠加记忆经验修正（move_memory_bonus）：历史赢谱落点加分、
-            # 败谱落点减分——记忆参与候选打分（8 对称归一化，见 memory.py）。
-            mem_bonus = self._memory_bonus()
+            # 坐标记忆仍保留查询接口，但不参与候选顺序、权重或落点。
             pts = {}
             for (rr, cc), s in [(p[:2], p[2]) for p in
                                 self.search._ordinary_candidates(board, player=player, with_score=True)]:
                 if (rr, cc) not in pts or s > pts[(rr, cc)]:
-                    pts[(rr, cc)] = min(max(float(s) + mem_bonus.get((rr, cc), 0.0), 1.0), 100.0)
+                    pts[(rr, cc)] = min(max(float(s), 1.0), 100.0)
             # 第四次落子起，谱点只补入根候选；不改递归宽度、温度或五态排序。
             # 使用原综合分作为排序/路线权重，不能把棋谱可信度直接当作温度。
-            book_move = self.opening_book.lookup(board, player)
             if book_move is not None:
                 self.opening_source = 'candidate'
                 if book_move not in pts:
                     rr, cc = book_move
                     mode = 'dual' if self.search._dual_score(board, rr, cc) > 0 else 'attack'
                     score = self.search._candidate_score(board, rr, cc, player, mode)
-                    pts[book_move] = min(max(float(score) + mem_bonus.get(book_move, 0.0), 1.0), 100.0)
+                    pts[book_move] = min(max(float(score), 1.0), 100.0)
             if not pts:
                 # 谱外仅一子等稀疏局面可能没有潜力/威胁候选；只在空池时补合法点。
                 # 复用已有几何工具，不再让它绕过正常多候选搜索或产生开局标签。
@@ -244,6 +256,7 @@ class Engine:
         #      浅推会漏杀/犹豫；深推验证后再落子。
         pts = cand['points']
         if cand['type'] == 'direct' and cand.get('reason') == 'my-five':
+            self.deep_search.last_temperature_kind = 'hard_terminal'
             first = pts[0] if isinstance(pts, list) else next(iter(pts))
             result['part4_result'] = {
                 'type': 'direct',
@@ -261,7 +274,8 @@ class Engine:
                 else:
                     # my-vcf / my-d33原来已用100权重，保持该语义。
                     pts = {p: 100.0 for p in pts}
-            ranked = self._rank_search(board, pts, player, complete_scores)
+            ranked = self._rank_search(board, pts, player, complete_scores,
+                                       proven_vcf=reason == 'my-vcf-proof')
             best = ranked[0] if ranked else None
             result['part4_result'] = {
                 'type': 'searched',

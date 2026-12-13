@@ -58,9 +58,11 @@ class Brain(object):
         self.my_color = None
 
     def _sync_move(self, r, c, player):
-        place(self.board, r, c, player)
+        if not place(self.board, r, c, player):
+            return False
         self.engine.on_move(self.board, r, c, player)
         self.moves.append({'r': r, 'c': c, 'player': player})
+        return True
 
     def _turn_color(self):
         """按着法数推断轮次（黑先）。"""
@@ -121,8 +123,15 @@ class Brain(object):
             return mv if mv else 'ERROR no legal move'
 
         if cmd == 'TURN':
-            x, y = self._parse_coords(args[0] if args else '')
-            self._sync_move(y, x, self._turn_color())   # 协议 (X,Y) → 内核 (r,c)
+            if self.board is None or len(args) != 1:
+                return 'ERROR invalid TURN'
+            try:
+                x, y = self._parse_coords(args[0])
+            except ValueError:
+                return 'ERROR invalid TURN coordinates'
+            player = self._turn_color()
+            if self.my_color == player or not self._sync_move(y, x, player):
+                return 'ERROR illegal TURN move'
             mv = self._pick()
             return mv if mv else 'ERROR no legal move'
 
@@ -158,7 +167,7 @@ class Brain(object):
 
     @staticmethod
     def _parse_coords(text):
-        xs, ys = text.split(',')[:2]
+        xs, ys = text.split(',')
         return int(xs), int(ys)
 
     def read_board(self, stream):
@@ -168,11 +177,6 @@ class Brain(object):
         对方多一子则本方白。按颜色交替重建以保持内核轮次一致；每种颜色内部保留
         输入顺序。有序输入不变，乱序输入不能恢复真实历史，只能重建等价盘面。
         """
-        # BOARD 是盘面重建，同局重复发送不能改变开局方向；START/RESTART 才重抽。
-        orientation = self.engine._opening_symmetry if self.engine is not None else None
-        self.reset()
-        if orientation is not None:
-            self.engine._opening_symmetry = orientation
         raw = []
         invalid = False
         while True:
@@ -197,18 +201,25 @@ class Brain(object):
         own = [(x, y) for x, y, field in raw if field == 1]
         opp = [(x, y) for x, y, field in raw if field == 2]
         if len(own) == len(opp):
-            self.my_color = BLACK
+            my_color = BLACK
             black, white = own, opp
         elif len(opp) == len(own) + 1:
-            self.my_color = WHITE
+            my_color = WHITE
             black, white = opp, own
         else:
             return 'ERROR invalid BOARD stone counts'
-        for i, (x, y) in enumerate(black):
-            self._sync_move(y, x, BLACK)
-            if i < len(white):
-                x, y = white[i]
-                self._sync_move(y, x, WHITE)
+        board = empty_board()
+        moves = []
+        for i, black_point in enumerate(black):
+            for (x, y), player in zip((black_point, *white[i:i + 1]), (BLACK, WHITE)):
+                board[y][x] = player
+                moves.append({'r': y, 'c': x, 'player': player})
+        # 先验证、重建再替换活动棋局；同局 BOARD 继承开局方向。
+        engine = service.create_engine()
+        if self.engine is not None:
+            engine._opening_symmetry = self.engine._opening_symmetry
+        engine.reset(moves)
+        self.engine, self.board, self.moves, self.my_color = engine, board, moves, my_color
         mv = self._pick()
         # 轮到对方时应回 ERROR（管理器据此判负/结束），不能静默不回——那会让对方等到超时
         return mv if mv else 'ERROR unexpected turn'
@@ -239,14 +250,14 @@ def run(stream_in=None, stream_out=None):
 def main(argv=None):
     """协议入口。
 
-    `--t0` 同时覆盖开局/中途冷启动与续温信用：批量自对弈时可降到 40 加速，
-    默认沿用引擎默认档（160），与界面/正式对局一致。用 parse_known_args，
+    `--t0` 同时覆盖开局和中途冷温，续温独立使用 CONTINUE_BASE：批量自对弈时可降到 40 加速，
+    默认开局160、中途120。用 parse_known_args，
     避免管理器传入的额外参数把引擎打死。
     """
     import argparse
     ap = argparse.ArgumentParser(description='Gomocup 协议入口（stdin/stdout）')
     ap.add_argument('--t0', type=float, default=None,
-                    help='同时覆盖冷启动与续温温度；不传保留正式160/120配置')
+                    help='覆盖开局和中途冷温；默认160/120，续温独立')
     args, _unknown = ap.parse_known_args(argv)
     if args.t0 is not None:
         from gomoku.core.deep_search import DeepSearch

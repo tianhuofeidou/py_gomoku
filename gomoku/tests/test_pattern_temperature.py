@@ -29,11 +29,11 @@ class PatternTemperatureTests(unittest.TestCase):
                 self.assertEqual(d._pattern_temperature_weight(player, 7, 7), 0.)
                 self.assertEqual(d._dt(0), 203.)
 
-    def test_defense_uses_actual_mover_shape(self):
+    def test_defense_uses_stronger_shape_for_either_mover(self):
         d = Engine().deep_search
-        with patch.object(d, '_sub_at', side_effect=lambda player,*args: 17 if player==WHITE else 10):
-            self.assertEqual(d._pattern_temperature_weight(WHITE, 7, 7), 0.)
-            self.assertAlmostEqual(d._pattern_temperature_weight(BLACK, 7, 7), 170/260*100.)
+        d.search.sb[7][7], d.search.sw[7][7] = 17, 10
+        self.assertAlmostEqual(d._pattern_temperature_weight(WHITE, 7, 7), 170/260*100.)
+        self.assertAlmostEqual(d._pattern_temperature_weight(BLACK, 7, 7), 170/260*100.)
 
     def test_cache_edges_preserve_composite_weight_but_not_its_temperature(self):
         for player in (BLACK, WHITE):
@@ -60,8 +60,8 @@ class PatternTemperatureTests(unittest.TestCase):
             board = empty_board()
             points = [(0, 0), (2, 2), (4, 4)]
             before = copy.deepcopy((board, engine.search.sb, engine.search.sw,
-                engine.search._direction_levels, engine.search.zero_history,
-                engine.search.zero_active, engine.search.gear, engine.search.gear_progress))
+                engine.search._direction_levels, engine.search._position_bits,
+                engine.search._symmetry_mismatches, engine.search.gear, engine.search.gear_progress))
             observer = Observer()
             d._debug_observer = observer
 
@@ -85,7 +85,7 @@ class PatternTemperatureTests(unittest.TestCase):
             self.assertEqual([step['cost'] for step in observer.steps], [53.]*3)
             self.assertEqual([step['temperature'] for step in observer.steps], [-52., -105., -158.])
             after = (board, engine.search.sb, engine.search.sw, engine.search._direction_levels,
-                     engine.search.zero_history, engine.search.zero_active,
+                     engine.search._position_bits, engine.search._symmetry_mismatches,
                      engine.search.gear, engine.search.gear_progress)
             self.assertEqual(after, before)
 

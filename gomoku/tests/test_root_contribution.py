@@ -329,14 +329,14 @@ class RootContributionTest(unittest.TestCase):
         _, board = picture('disjoint')
         eng = self._real_engine(board)
         before = copy.deepcopy((board, eng.moves, eng.search.sb, eng.search.sw,
-                                eng.search._direction_levels, eng.search.zero_history,
-                                eng.search.zero_active))
+                                eng.search._direction_levels, eng.search.gear_progress,
+                                eng.search._gear_active))
         result = eng.analyze_turn(board, WHITE)
         report = eng.deep_search.root_contribution_report
         self.assertIsNotNone(report)
         self.assertEqual((board, eng.moves, eng.search.sb, eng.search.sw,
-                          eng.search._direction_levels, eng.search.zero_history,
-                          eng.search.zero_active), before)
+                          eng.search._direction_levels, eng.search.gear_progress,
+                          eng.search._gear_active), before)
         self.assertIn('ranked', result['part4_result'])
 
     def test_real_no_common_root_leaf(self):

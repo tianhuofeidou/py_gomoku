@@ -3,15 +3,15 @@
 # 职责：对候选点做多步递归推演，返回分支分最高的落子点
 #
 # 核心机制：
-#   - 温度银行：普通步按落子方的纯棋型分扣温，综合候选分仍用于排序/路线权重
-#       w_type = TYPE_SCORE[落子前预测子类]/SCORE_MAX*100
+#   - 温度银行：普通步按双方纯棋型基础分较大值扣温，综合候选分仍用于排序/路线权重
+#       w_type = max(TYPE_SCORE[黑方预测子类], TYPE_SCORE[白方预测子类])/SCORE_MAX*100
 #       DT = DT_M*((100-w_type)/100)^DT_POW + DT_N
 #       战术前8手免耗温，之后按2/4/8梯度；温尽由战术预算规则停止，
 #       额外8手延伸默认关闭，实际硬胜败优先停止
 #   - 一层 = 本方+对方一个完整回合；候选与分数保留路径权重回溯，
 #     胜败状态另按双方最优选择汇总，不将分数汇总误当成胜败证明
-#   - 叶子评估：实际成五终局 ±1000；僵持叶子读当前棋盘两张状态表，
-#     按成五/强必杀/弱必杀优先级判定，其余全盘加和走平滑累进税
+#   - 叶子评估：实际成五终局 ±1000；僵持叶子用战术位图判定必杀档，
+#     其余由子类计数算基础分差，加入实际下一手的先手分后走平滑累进税
 #   - cache：按"已落子序列"缓存分支分，序列前缀复用（同序列只推一次）；
 #       真实换根后的旧叶子按当前根距离拨温，每4手减半，旧欠温继续抵扣
 #
@@ -32,7 +32,7 @@ from . import search as search_module
 
 class DeepSearch:
     """深推器：温度银行驱动的递归推演。
-    持有 Search 实例（提供 candidates/_fallback 取候选点），
+    持有 Search 实例（提供战术和普通候选），
     供 engine 的 compute_move / analyze_turn 调用。"""
 
     # 温度参数（结构：幂函数降温，参数交给 GA 寻优）
@@ -62,21 +62,16 @@ class DeepSearch:
     # 叶子评估基础分：仅 5~16 号点型参与全盘加和。
     #   0-4 必杀点由必杀优先级单独判定，这里保留 0 占位；
     #   5-8 a1 冲四系，9-12 a2 活三系，13-16 b 潜力系，17 none=0。
-    # 根决策方与对手使用两套分值，体现先手优势。
-    MY_SUB_VALUE = (
+    # 正式普通叶子双方共用同一份不可变基础分；离线实验可分别覆写两个引用。
+    SUB_VALUE = (
         0.0, 0.0, 0.0, 0.0, 0.0,
-        400.0, 350.0, 300.0, 250.0,
-        350.0, 300.0, 220.0, 150.0,
-        120.0, 90.0, 60.0, 30.0,
+        325.0, 275.0, 230.0, 185.0,
+        275.0, 230.0, 170.0, 115.0,
+        90.0, 67.5, 45.0, 22.5,
         0.0,
     )
-    OPP_SUB_VALUE = (
-        0.0, 0.0, 0.0, 0.0, 0.0,
-        250.0, 200.0, 160.0, 120.0,
-        200.0, 160.0, 120.0, 80.0,
-        60.0, 45.0, 30.0, 15.0,
-        0.0,
-    )
+    MY_SUB_VALUE = SUB_VALUE
+    OPP_SUB_VALUE = SUB_VALUE
     # 必杀优先级分值（当前决策方视角）：
     KILL_VALUE_WIN = 920.0           # 成五（0）
     KILL_VALUE_STRONG = 850.0        # 我方强必杀（1/2/3）
@@ -87,10 +82,9 @@ class DeepSearch:
     # 无必杀全盘和的平滑累进税参数：
     LEAF_TAX_R = 0.05                # 长期边际保留比例
     LEAF_TAX_S = 500.0               # 过渡尺度
-    # 无必杀时全盘差 D 的叶子分：
+    # 无必杀时 D 为全盘基础分差加带符号的先手分：
     #   sign(D) * (r*|D| + (1-r)*S*(1 - exp(-|D|/S)))
     PRUNE_W = 0.02                 # 剪枝阈值：分支绝对路径权重低于此值不往下推（至少保留最强一支）
-    GEAR_OPP_COEF = {1: 1.2, 2: 1.1, 3: 1.0, 4: 0.9}  # 攻防档位系数：乘在对手全盘和上
     # 跨回合拨温：64 * 2^(-当前根深度/4)，与旧欠温相加，负数仍保留。
     # 权重只作原有准入限制，不额外加温；硬结论和实际成五不进入续推。
     CONTINUE_W_MIN = 0.10
@@ -102,6 +96,8 @@ class DeepSearch:
     def __init__(self, search):
         self.search = search        # Search 实例：候选点来源
         self._root_pass = None  # 单次搜索上下文；硬态定分后不再开补分遍。
+        self._leaf_turn = None  # 仅预算叶子评分期间设置；旧诊断不猜测行棋方。
+        self._root_vcf = None  # Engine 提供的 (真实根局面键, 落子方, 已证明起手)。
         self._cold_temperature = None  # Engine仅在本次新建树时指定；不改变续温T0。
         self.last_temperature_kind = None
         self._debug_observer = None  # 桌面调试可选观察者；不参与缓存身份或选点。
@@ -129,6 +125,8 @@ class DeepSearch:
 
     def clear_search_cache(self):
         """显式重建/悔棋清空旧树；不影响棋盘、参数或对局记忆。"""
+        self._key_sync_active = False
+        self._key_board = None
         self._tree_root = None
         self._tree_signature = None
         self._tree_epoch = 0
@@ -146,8 +144,23 @@ class DeepSearch:
 
     @staticmethod
     def _position_key(board):
-        # 保持行优先的完整字节键；逐行交给bytes打包，避免Python逐格生成。
-        return b''.join(map(bytes, board))
+        """全量生成精确局面键；黑白各一张225位位图，位序按行优先。"""
+        black = white = 0
+        for r, row in enumerate(board):
+            for c, cell in enumerate(row):
+                bit = 1 << (r * SIZE + c)
+                if cell == BLACK:
+                    black |= bit
+                elif cell == WHITE:
+                    white |= bit
+        return black, white
+
+    def _synced_position_key(self, board):
+        """搜索内部盘面读取journal同步键；独立盘面仍以内容全量校验。"""
+        if (getattr(self, '_key_sync_active', False)
+                and getattr(self, '_key_board', None) is board):
+            return self.search._position_bits
+        return self._position_key(board)
 
     @staticmethod
     def _new_tree_node(key):
@@ -168,9 +181,18 @@ class DeepSearch:
         previous = self._tree_root
         node = (self._tree_root['children'].get((r, c, player))
                 if self._tree_root is not None else None)
-        self._tree_root = (node if node is not None and node['board'] == key
-                           and node.get('gear_context') in (None, self.search._gear_context())
-                           else self._new_tree_node(key))
+        if (node is not None and node['board'] == key
+                and node.get('gear_context') in (None, self.search._gear_context())):
+            # 未建边的裸节点只有局面与档位，没有路径折扣；已建边必须校验权重。
+            old_weight = next((float(edge[5]) for edge in previous['edges'] or ()
+                               if edge[:3] == (r, c, player)), 1.0 if previous['edges'] is None else 0.0)
+            if not math.isfinite(old_weight) or old_weight <= 0:
+                node = None
+            elif old_weight != 1.0:
+                self._normalize_subtree_weights(node, old_weight)
+        else:
+            node = None
+        self._tree_root = node if node is not None else self._new_tree_node(key)
         self._tree_root['mover'] = player
         if self._debug_observer is not None:
             self._debug_emit('reroot', self._tree_root, previous=previous,
@@ -178,6 +200,28 @@ class DeepSearch:
         self._tree_epoch += 1
         self._cache_positions = {}
         self._cache_paths = {}
+
+    @staticmethod
+    def _normalize_subtree_weights(root, denominator):
+        """把命中子树中的绝对路径权重统一换算到新根视角。"""
+        scale = 1.0 / float(denominator)
+        stack = [root]
+        seen = set()
+        while stack:
+            node = stack.pop()
+            if id(node) in seen:
+                continue
+            seen.add(id(node))
+            if node.get('edges') is not None:
+                node['edges'] = tuple(edge[:5] + (float(edge[5]) * scale,)
+                                      for edge in node['edges'])
+            node['pending_edges'] = tuple(edge[:5] + (float(edge[5]) * scale,)
+                                          for edge in node.get('pending_edges', ()))
+            for name in ('frontier', 'resume_source'):
+                value = node.get(name)
+                if value is not None and 'path_weight' in value:
+                    value['path_weight'] = float(value['path_weight']) * scale
+            stack.extend((node.get('children') or {}).values())
 
     def _reuse_signature(self):
         # 参数寻优会临时改类常量/模块权重；身份不同不能继承旧树结论。
@@ -195,6 +239,8 @@ class DeepSearch:
         """根建树预算与跨回合拨温分开；直接DeepSearch调用仍使用T0。"""
         return float(self.T0 if self._cold_temperature is None else self._cold_temperature)
 
+    _local_batch_tree = False
+
     def _begin_search_cache(self, board, trace):
         self._cold_results = None
         self.cache_stats = dict.fromkeys(self.cache_stats, 0)
@@ -205,7 +251,11 @@ class DeepSearch:
         if not self._reuse_active:
             return
         signature = self._reuse_signature()
-        key = self._position_key(board)
+        key = getattr(self, '_pending_verified_key', None)
+        if key is None:
+            key = self._position_key(board)
+        self._pending_verified_key = None
+        self.search._position_bits = key
         if signature != self._tree_signature:
             self._tree_root = None
             self._tree_signature = signature
@@ -216,16 +266,16 @@ class DeepSearch:
         self._cache_positions = {key: self._tree_root}
         self._cache_paths = {(): self._tree_root}
         root = self._tree_root
-        if self._debug_observer is not None:
-            self._debug_emit('root', root, epoch=self._tree_epoch)
         if (root['main_player'] is None and not root['children']
                 and root['edges'] is None and root['frontier'] is None):
             self._cold_results = {}
+        self._key_board = board
+        self._key_sync_active = True
 
     def _position_node(self, board):
         if not self._reuse_active:
             return None
-        key = self._position_key(board)
+        key = self._synced_position_key(board)
         node = self._cache_positions.get(key)
         if node is None:
             node = self._new_tree_node(key)
@@ -239,7 +289,7 @@ class DeepSearch:
         if not path:
             return self._tree_root
         parent = self._cache_paths[path[:-1]]
-        key = self._position_key(board)
+        key = self._synced_position_key(board)
         node = parent['children'].get(path[-1])
         if node is None or node['board'] != key:
             node = self._new_tree_node(key)
@@ -259,17 +309,17 @@ class DeepSearch:
                              weight=branch[-1][3], depth=len(branch))
         return node
 
-    def _history_key(self):
-        return (tuple(tuple(self.search.zero_history[p]) for p in (BLACK, WHITE)),
-                self.search._gear_context())
-
     def _tactical_result(self, board, player):
         node = self._position_node(board)
         if node is not None and player in node['tactical']:
             self.cache_stats['tactical_hits'] += 1
             reason, items = node['tactical'][player]
             return reason, dict(items)  # 保留顺序和权重，隔离调用方修改。
-        reason, points = self.search.tactical_candidates(board, player)
+        proof = self._root_vcf
+        if proof is not None and player == proof[1] and self._synced_position_key(board) == proof[0]:
+            reason, points = 'my-vcf-proof', {proof[2]: 100.0}
+        else:
+            reason, points = self.search.tactical_candidates(board, player)
         if node is not None:
             self.cache_stats['tactical_misses'] += 1
             node['tactical'][player] = (reason, tuple(points.items()))
@@ -362,14 +412,14 @@ class DeepSearch:
     def _result_key(self, player, main_player, temperature, path_weight, tactical_count=0,
                     extension_state=(0, 0, 0), *, depth=None):
         return (player, main_player, float(temperature), float(path_weight),
-                self._history_key(), tactical_count, tuple(extension_state),
+                self.search._gear_context(), tactical_count, tuple(extension_state),
                 max(0, self.MIN_SEARCH_PLIES - depth) if depth is not None else 0)
 
     def _cold_result_key(self, board, player, opp, main_player, temperature,
                          path_weight, depth, tactical_count=0, extension_state=(0, 0, 0)):
         """同次冷算的全分结果键；判态部分分及热树均不能进入此表。
 
-        温度/路径权重影响后续展开与剪枝，历史影响叶子评分，深度影响
+        温度/路径权重影响后续展开与剪枝，五档进度影响候选分配，深度影响
         保存的末端元数据。全部精确匹配，不用棋盘键代替有效搜索上下文。
         """
         context = self._root_pass
@@ -377,9 +427,9 @@ class DeepSearch:
                 or context is not None and context['mode'] != 'full'):
             return None
         t0 = self._initial_temperature() if context is None else context['t0']
-        return (self._position_key(board), player, opp, main_player,
+        return (self._synced_position_key(board), player, opp, main_player,
                 float(temperature), float(path_weight), depth,
-                self._history_key(), float(t0), tactical_count, tuple(extension_state))
+                self.search._gear_context(), float(t0), tactical_count, tuple(extension_state))
 
     @staticmethod
     def _copy_cold_subtree(target, source):
@@ -475,6 +525,16 @@ class DeepSearch:
                              pending_moves=[edge[:3] for edge in node['pending_edges']])
         allowed = set(node['batch_moves'])
         return [item for item in items if (item[1], item[2], player) in allowed]
+
+    def _open_pending_root_batch(self, node):
+        if node is None or not node['pending_edges']:
+            return ()
+        pending = node['pending_edges']
+        added = pending[:self.TACTICAL_BATCH_SIZE]
+        node['pending_edges'] = pending[len(added):]
+        node['batch_moves'] += tuple(edge[:3] for edge in added)
+        self.cache_stats['pending_expansions'] += len(added)
+        return added
 
     @staticmethod
     def _pending_state(node, states):
@@ -714,24 +774,35 @@ class DeepSearch:
             'reason': None,
         }
 
-    def cached_turn(self, board, player):
-        """Engine在生成候选前调用；返回None才允许建立一棵新树。"""
+    def cached_turn(self, board, player, *, required_roots=None):
+        """续推兼容旧树；显式谱着需要匹配当前根边和权重。"""
         node = self._tree_root
         if (type(self) is not DeepSearch
                 or '_leaf_score_impl' in self.__dict__ or node is None
                 or node['board'] != self._position_key(board)
                 or node['main_player'] != player
+                or (required_roots is not None and
+                    tuple(edge[:4] for edge in node['edges'] or ()) != required_roots)
                 or node.get('gear_context') not in (None, self.search._gear_context())
                 or (node['edges'] is None and node['frontier'] is None)
                 or self._tree_signature != self._reuse_signature()):
             return None
         self._begin_search_cache(board, False)
-        if self._debug_observer is not None:
-            self._debug_emit('cache_hit', node, reason='cached_turn')
         try:
+            if self._debug_observer is not None:
+                self._debug_emit('root', node, epoch=self._tree_epoch)
+                self._debug_emit('cache_hit', node, reason='cached_turn')
             self.reset_leaf_eval_stats()
             self._continue_cached_move(board, node, player, [], [], self.T0, 1.0)
             edges = node['edges'] or ()
+            while node['pending_edges']:
+                pending = set(edge[:3] for edge in node['pending_edges'])
+                available = [node['children'].get(edge[:3]) for edge in edges if edge[:3] not in pending]
+                if not available or not all(child and child['move_result']
+                        and child['move_result']['state'] == self.STATE_LOSE for child in available):
+                    break
+                self._open_pending_root_batch(node)
+                self._walk_cached_edges(board, node, player, [], [])
             points = {(r, c): w for r, c, p, w, _t, _q in edges if p == player}
             rows = []
             for r, c, p, _w, _t, _q in edges:
@@ -765,8 +836,13 @@ class DeepSearch:
             self.cache_stats['subtree_hits'] += 1
             self._refresh_root_contribution_report(rows)
             return points, node.get('selection_reason'), rows
+        except BaseException:
+            self.clear_search_cache()
+            raise
         finally:
             self._reuse_active = False
+            self._key_sync_active = False
+            self._key_board = None
             self._cache_positions = {}
             self._cache_paths = {}
             self._cold_results = None
@@ -863,8 +939,13 @@ class DeepSearch:
                 child = self._remember_position(board, branch)
                 child['tactical_count'] = count
                 self._save_extension_state(child, context)
-                self._continue_cached_move(board, child, main_player, branch, contexts,
-                                           temperature, path_weight)
+                if node['selection_reason'] == 'my-vcf-proof' and (r, c) in dict(node['tactical'][player][1]):
+                    won = player == main_player
+                    self._store_cached_move(child, self.WIN_SCORE if won else -self.WIN_SCORE,
+                                            self.STATE_WIN, int(won), int(not won), 1, main_player)
+                else:
+                    self._continue_cached_move(board, child, main_player, branch, contexts,
+                                               temperature, path_weight)
             finally:
                 self.search.restore(journal)
                 contexts.pop()
@@ -1050,13 +1131,13 @@ class DeepSearch:
         return self.TACTICAL_COSTS[stage]
 
     def _pattern_temperature_weight(self, player, r, c):
-        """落子前读取该方落下后的预测棋型，归一化后仅用于普通扣温。
+        """落子前读取双方预测棋型基础分的较大值，仅用于普通扣温。
 
-        防守点同样看实际落子方，而非对方威胁方；无对应棋型基础分时为0。
+        防守候选可能由对方威胁驱动，仍按双方基础分较大值计费；无分时为0。
         综合候选分、邻近加分和攻防一体奖励不进入耗温，原排序/剪枝仍保留。
         """
-        sub = self._sub_at(player, r, c)
-        raw = float(search_module.TYPE_SCORE.get(sub, 0.0))
+        raw = max(float(search_module.TYPE_SCORE.get(self._sub_at(side, r, c), 0.0))
+                  for side in (BLACK, WHITE))
         return max(0.0, min(100.0, raw / search_module.SCORE_MAX * 100.0))
 
     def _minimum_depth_pending(self, depth):
@@ -1075,7 +1156,7 @@ class DeepSearch:
         if reason in ('opp-vcf', 'opp-d33') and not points:
             return False  # 防守无解优先，不能被次数上限遮成未知。
         # 实际成五优先于延伸/温度截断。
-        if reason == 'my-five':
+        if reason in ('my-five', 'my-vcf-proof'):
             return False
         if self._extension_limit_reached(extension_count):
             return True
@@ -1126,6 +1207,8 @@ class DeepSearch:
             node = self._tree_root if self._reuse_active else None
             if node is not None:
                 node['mover'] = 3-player
+                if self._debug_observer is not None:
+                    self._debug_emit('root', node, epoch=self._tree_epoch)
             score = self._no_defense_leaf(board, node, [], [], player, player, self.T0, 1.)
             if score is None:
                 raise RuntimeError('无解根的防守条件已改变')
@@ -1135,6 +1218,8 @@ class DeepSearch:
             return rows
         finally:
             self._reuse_active = False
+            self._key_sync_active = False
+            self._key_board = None
             self._cache_positions = {}
             self._cache_paths = {}
             self._cold_results = None
@@ -1154,7 +1239,12 @@ class DeepSearch:
             node['frontier']['leaf_end_reason'] = ('tactical_extension' if extension_cut else
                                                   'tactical_budget' if tactical else 'temperature')
             node['frontier']['to_move'] = turn
-        score = self._leaf_score(board, branch, status, score_player, contexts)
+        previous_turn = self._leaf_turn
+        self._leaf_turn = turn
+        try:
+            score = self._leaf_score(board, branch, status, score_player, contexts)
+        finally:
+            self._leaf_turn = previous_turn
         self._update_frontier(node, score=score)
         if self._debug_observer is not None:
             self._debug_emit('cutoff', node, turn=turn, score_player=score_player, score=score,
@@ -1168,7 +1258,7 @@ class DeepSearch:
         """战术截断的一层静态应手值，不把opp-*直接等同于负分。
 
         评估当前档位所有合法候选，以原权重归一汇总。模拟后按下一行棋方
-        评估，再转回score_player；没有反四奖励、新分值或递归战术延伸。
+        评估，再转回score_player；不额外加反四奖励或递归延伸。
         这里只给估值，不产生新的硬胜败状态。journal必须成对恢复。
         """
         _reason, points = self._tactical_result(board, turn)
@@ -1185,14 +1275,14 @@ class DeepSearch:
                     score = self.WIN_SCORE if turn == score_player else -self.WIN_SCORE
                 else:
                     next_turn = 3-turn
-                    value = self._stale_result_score(board, next_turn)
+                    value = self._stale_result_score(board, next_turn, turn=next_turn)
                     score = value if next_turn == score_player else -value
                 weighted.append((weight, score))
             finally:
                 self.search.restore(journal)
                 board[r][c] = EMPTY
         return (self._weighted_average(weighted) if weighted else
-                self._stale_result_score(board, score_player))
+                self._stale_result_score(board, score_player, turn=turn))
 
     @staticmethod
     def _step_quality(w, cand_ws):
@@ -1376,74 +1466,77 @@ class DeepSearch:
         state = self.search.sb if player == BLACK else self.search.sw
         return state[r][c]
 
-    def _scan_leaf_tables(self, board, my_state, opp_state):
-        """一次扫描双方状态表，返回 (我方档, 我方和, 对方档, 对方和)。
+    def _scan_leaf_tables(self, board, my_state, opp_state, player):
+        """旧诊断接口：返回 (我方档, 我方和, 对方档, 对方和)。"""
+        mine, other = self._leaf_features(board, my_state, opp_state, player)
+        return mine[:2] + other[:2]
+
+    def _leaf_features(self, board, my_state, opp_state, player):
+        """每方返回（必杀档、基础和、有效普通子类计数），与行棋方无关。
 
         必杀档：0=无、1=弱必杀(4)、2=强必杀(1/2/3)、3=成五(0)。
-        只统计空点；5~16 号按双方基础分累加。
-        只有我方成五点可安全早停；其余必须扫描完全盘，避免漏掉后续更高档。
+        索引只含空点；除我方成五保留早停返回值外，双方总和均照常返回。
+        四三临时降级只影响本次计算，不写回子类、计数或位图。
         """
-        my_tier = opp_tier = 0
-        my_total = opp_total = 0.0
-        my_values = self.MY_SUB_VALUE
-        opp_values = self.OPP_SUB_VALUE
-        for r in range(SIZE):
-            brow = board[r]
-            mrow = my_state[r]
-            orow = opp_state[r]
-            for c in range(SIZE):
-                if brow[c] != EMPTY:
-                    continue
-                v = mrow[c]
-                if v == 0:
-                    my_tier = 3
-                elif v <= 3:
-                    if my_tier < 2:
-                        my_tier = 2
-                elif v == 4:
-                    if my_tier < 1:
-                        my_tier = 1
-                elif v <= 16:
-                    my_total += my_values[v]
-                v = orow[c]
-                if v == 0:
-                    opp_tier = 3
-                elif v <= 3:
-                    if opp_tier < 2:
-                        opp_tier = 2
-                elif v == 4:
-                    if opp_tier < 1:
-                        opp_tier = 1
-                elif v <= 16:
-                    opp_total += opp_values[v]
-                if my_tier == 3:
-                    # 我方成五优先级最高，不需要继续确认对手
-                    return my_tier, 0.0, 0, 0.0
-        return my_tier, my_total, opp_tier, opp_total
+        bits = self.search._tactical_bits
+        mine, other = ('b_', 'w_') if player == BLACK else ('w_', 'b_')
+        if bits[mine + 'five']:
+            return (3, 0.0, ()), (0, 0.0, ())
 
-    def _stale_result_score(self, board, player):
+        return (self._leaf_side(board, my_state, player, mine, self.MY_SUB_VALUE),
+                self._leaf_side(board, opp_state, 3 - player, other, self.OPP_SUB_VALUE))
+
+    def _leaf_side(self, board, state, player, prefix, values):
+        bits = self.search._tactical_bits
+        counts = self.search._subclass_counts[player]
+        ordinary = counts[5:17]
+        total = sum((counts[grade] * values[grade] for grade in range(5, 17)), 0.0)
+        tier = 3 if bits[prefix + 'five'] else int(bool(bits[prefix + 'd33']))
+        vcf = bits[prefix + 'vcf']
+        if vcf and (not counts[3] or counts[1] or counts[2]):
+            tier = max(tier, 2)
+        if counts[3]:
+            while vcf:
+                low = vcf & -vcf
+                vcf ^= low
+                r, c = divmod(low.bit_length() - 1, SIZE)
+                if state[r][c] != 3:
+                    continue
+                grade = self.search._decision_subclass(board, r, c, player, 3)
+                if grade == 3:
+                    tier = max(tier, 2)
+                else:
+                    # 原始 3 号不在基础和里，降级权重只加一次。
+                    total += values[grade]
+                    if 5 <= grade <= 16:
+                        ordinary[grade - 5] += 1
+        return tier, total, tuple(ordinary)
+
+    def _stale_result_score(self, board, player, *, turn=None):
         """僵持叶子评估：读当前棋盘两张状态表，按目标设计判定。
 
         优先级（当前决策方视角，命中即停，只看有无、不数个数）：
           我方成五(0) → +920；对方成五(0) → -920；
           我方强必杀(1/2/3) → +850；对方强必杀(1/2/3) → -700；
           我方弱必杀(4) → +650；对方弱必杀(4) → -500；
-          双方都无 0~4 → 全盘 5~16 基础分求和：
-            D = 我方和 − 对方和 × 攻防系数
-            叶子分 = sign(D) × [r|D| + (1−r)S(1−e^(−|D|/S))]
-        不读历史 ctx 快照，也不使用候选名次权重。
+           双方都无有效 0~4 → 全盘 5~16 基础分求和：
+              D = 我方和 − 对方和 + 带符号的先手分
+             叶子分 = sign(D) × [r|D| + (1−r)S(1−e^(−|D|/S))]
+        先手分只取实际下一手一方的最强普通点，未知行棋方时不加。
+        不读历史 ctx 快照，也不使用深度、候选名次权重或历史倍率。
         """
         my_state = self.search.sw if player == WHITE else self.search.sb
         opp_state = self.search.sb if player == WHITE else self.search.sw
         node = self._position_node(board)
         if node is not None and player in node['features']:
             self.cache_stats['feature_hits'] += 1
-            my_tier, my_total, opp_tier, opp_total = node['features'][player]
+            mine, other = node['features'][player]
         else:
-            features = self._scan_leaf_tables(board, my_state, opp_state)
+            mine, other = self._leaf_features(board, my_state, opp_state, player)
             if node is not None:
-                node['features'][player] = features
-            my_tier, my_total, opp_tier, opp_total = features
+                node['features'][player] = mine, other
+        my_tier, my_total, my_counts = mine
+        opp_tier, opp_total, opp_counts = other
         if my_tier == 3:
             return self.KILL_VALUE_WIN
         if opp_tier == 3:
@@ -1456,9 +1549,19 @@ class DeepSearch:
             return self.KILL_VALUE_WEAK
         if opp_tier == 1:
             return self.KILL_VALUE_WEAK_OPP
-        gear = self.search._target_gear(board, player)
-        opp_total *= self.GEAR_OPP_COEF.get(gear, 1.0)
-        diff = my_total - opp_total
+        tempo = 0.0
+        if turn in (BLACK, WHITE):
+            counts = my_counts if turn == player else opp_counts
+            top = max((value for count, value in zip(counts, self.SUB_VALUE[5:17])
+                       if count), default=0.0)
+            tempo = 100.0 * (top / 325.0) ** 2
+            if turn != player:
+                tempo = -tempo
+        return self._ordinary_leaf_score(my_total - opp_total, tempo, my_counts, opp_counts)
+
+    def _ordinary_leaf_score(self, base_diff, tempo, my_counts, opp_counts):
+        """先合并分差和先手分，再压缩；有效计数同时供离线记录器使用。"""
+        diff = base_diff + tempo
         x = abs(diff)
         value = self.LEAF_TAX_R * x + (1.0 - self.LEAF_TAX_R) * self.LEAF_TAX_S * (
             1.0 - math.exp(-x / self.LEAF_TAX_S))
@@ -1466,24 +1569,44 @@ class DeepSearch:
 
 
     def _leaf_score(self, board, branch, status, player, ctx_branch=None):
-        node = self._position_node(board)
-        value_key = (status, player, self._history_key(),
-                     self._tactical_count(ctx_branch, node), self._extension_state(ctx_branch, node))
+        context = self._root_pass
+        use_tree_cache = self._reuse_active
+        use_memo_cache = context is not None and context['memo_leaves']
+        node = self._position_node(board) if use_tree_cache else None
+        value_key = None
+        memo_key = None
+        if use_tree_cache or use_memo_cache:
+            if status in ('win', 'lose'):
+                # 终局常量仅由状态和评分视角决定。
+                value_key = (status, player)
+            elif status == 'stale':
+                # 普通静态叶分只依赖评分方与实际下一手方；历史、战术路径不参与评分。
+                value_key = (status, player, self._leaf_turn)
+            elif status == 'tactical_extension':
+                # 延伸分只依赖评分方视角下的新增威胁差，不依赖累计手数。
+                _count, black, white = self._extension_state(ctx_branch, node)
+                value_key = (status, player, black - white)
+            else:
+                # 战术预算及未知状态保留原先的完整上下文隔离。
+                value_key = (status, player, self._leaf_turn, self.search._gear_context(),
+                             self._tactical_count(ctx_branch, node),
+                             self._extension_state(ctx_branch, node))
+            if use_memo_cache:
+                # 单轮备忘仍按完整走法路径隔离，避免共享不同路径的预算结果。
+                memo_key = (tuple(branch),) + value_key
         if node is not None and value_key in node['values']:
             self.cache_stats['leaf_hits'] += 1
             if self._debug_observer is not None:
                 self._debug_emit('leaf', node, status=status, score_player=player,
                                  score=node['values'][value_key], cached=True)
             return node['values'][value_key]
-        context = self._root_pass
-        if context is None or not context['memo_leaves']:
+        if not use_memo_cache:
             value = self._leaf_score_impl(board, branch, status, player, ctx_branch)
         else:
-            key = (tuple(branch), status, player, self._extension_state(ctx_branch, node))
-            if key not in context['leaves']:
-                context['leaves'][key] = self._leaf_score_impl(
+            if memo_key not in context['leaves']:
+                context['leaves'][memo_key] = self._leaf_score_impl(
                     board, branch, status, player, ctx_branch)
-            value = context['leaves'][key]
+            value = context['leaves'][memo_key]
         if node is not None:
             node['values'][value_key] = value
             if status in ('win', 'lose'):
@@ -1509,7 +1632,7 @@ class DeepSearch:
             self.cache_stats['tactical_cutoffs'] += 1
             self.leaf_eval_stats['reason'] = '纯算法：战术预算截断，一层静态应手'
             return self._tactical_budget_score(board, int(status.split(':')[1]), player)
-        return self._stale_result_score(board, player)
+        return self._stale_result_score(board, player, turn=self._leaf_turn)
 
 
     # ---------- 候选点展开（供推演层） ----------
@@ -1696,7 +1819,7 @@ class DeepSearch:
         cand_wins = []                       # 子子树 main 视角必胜判定节点数
         cand_losses = []
         cand_totals = []                     # 子分支全部节点数（含未判定）
-        tactical_points = self._tactical_points(board, player)
+        _, tactical_points = self._tactical_result(board, player)
         # kept首项已是绝对路径权重，不能再乘一次path_w。
         for (candidate_path_w, r, c, w) in kept:
             if board[r][c] != EMPTY:
@@ -1712,155 +1835,159 @@ class DeepSearch:
             branch.append((r, c, player, w))
             ctx_branch.append(ctx)
             j_w = {}
-            self.search.on_move(board, r, c, player, journal=j_w, record_history=False)
-            self._finish_extension_step(ctx, board, player)
-            tree_node = self._remember_position(board, branch)
-            self._save_extension_state(tree_node, ctx)
-            if tree_node is not None:
-                tree_node['tactical_count'] = ctx['tactical_count']
-            temp_after = temp - self._path_temperature_cost(cost_weight, is_tactical, tactical_count, temp)
-            self._debug_step(tree_node, temp, temp_after, w, is_tactical, ctx['tactical_count'],
-                             cost_weight=cost_weight)
-            temp_after = self._resume_temperature(tree_node, player, temp_after, depth=len(branch))
-            if trace:
-                print('  ' * indent + '+- %s落%s%d w=%g t=%g' % (
-                    'W' if player == WHITE else 'B', 'ABCDEFGHIJKLMNO'[c], r + 1, w, temp))
-            if self._check_win(board, r, c, player):
-                ctx['fatal'] = 1          # 成五 = 必杀步（新字段）
-                score = self._leaf_score(board, branch, 'win', player, ctx_branch)
-                branch_state = self._leaf_forced_state(ctx_branch, player, main_player)   # player 视角
-                new_branch_state = 1 if branch_state == 1 else 0
-                cw = 1 if branch_state == 1 else 0
-                cl = 0
-                c_total = 1              # 该候选子节点本身
-                if trace:
-                    print('  ' * indent + '   -> WIN %g' % score)
-            elif self._temperature_exhausted(board, opp, temp_after, ctx['tactical_count'],
-                                               self._resume_blocked(tree_node, player),
-                                               ctx['extension_state'][0], depth=len(branch)):
-                # 普通候选或实验战术免费额度耗尽时，在当前盘面结算预算叶子。
-                ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
-                score = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
-                                          opp, temp_after, candidate_path_w)
-                branch_state = new_branch_state = 0
-                cw = cl = 0
-                c_total = 1
-                if trace:
-                    print('  ' * indent + '   -> 本方落子后温度尽 leaf=%g' % score)
-            else:
+            try:
+                self.search.on_move(board, r, c, player, journal=j_w, record_history=False)
+                self._finish_extension_step(ctx, board, player)
+                tree_node = self._remember_position(board, branch)
+                self._save_extension_state(tree_node, ctx)
                 if tree_node is not None:
-                    tree_node['frontier'] = None  # 旧末端已展开，新欠温记在新末端。
-                # 仅保留实验上下文特征，不作为胜败种子的门槛。
-                ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
-                # 对方应手与本方规则对称：战术保留分批资格，普通候选最多4点。
-                opp_pts = self._candidate_points(board, opp, 5, plies=len(branch))
-                if not opp_pts:
-                    proof_score = self._no_defense_leaf(board, tree_node, branch, ctx_branch,
-                        main_player, opp, temp_after, candidate_path_w)
-                    if proof_score is None:
-                        score = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
-                                                  opp, temp_after, candidate_path_w)
-                    branch_state = new_branch_state = 1 if proof_score is not None else 0
-                    if proof_score is not None:
-                        score = proof_score
-                    cw, cl = int(proof_score is not None), 0
-                    c_total = 1          # 无解叶子或普通无应手末端
-                else:
-                    opp_tactical_points = self._tactical_points(board, opp)
-                    opp_cand_ws = [x[2] for x in opp_pts]
-                    # 本方绝对路径权重只乘一次对方本步质量，不重复累计前缀。
-                    opp_raw = []
-                    for (or_, oc, ow) in opp_pts:
-                        oq = self._step_quality(ow, opp_cand_ws)
-                        opp_raw.append((candidate_path_w * oq, or_, oc, ow))
-                    opp_kept = self._prune_branches(opp_raw)
-                    opp_kept = self._cache_edges(board, tree_node, opp, opp_kept, temp_after, main_player)
-                    opp_weighted = []
-                    opp_states = []          # 直接对方应手的硬状态（opp 视角）
-                    grandchild_states = []   # 本方直接下一手的状态，不收集更深层败点
-                    cw = 0
+                    tree_node['tactical_count'] = ctx['tactical_count']
+                temp_after = temp - self._path_temperature_cost(cost_weight, is_tactical, tactical_count, temp)
+                self._debug_step(tree_node, temp, temp_after, w, is_tactical, ctx['tactical_count'],
+                                 cost_weight=cost_weight)
+                temp_after = self._resume_temperature(tree_node, player, temp_after, depth=len(branch))
+                if trace:
+                    print('  ' * indent + '+- %s落%s%d w=%g t=%g' % (
+                        'W' if player == WHITE else 'B', 'ABCDEFGHIJKLMNO'[c], r + 1, w, temp))
+                if self._check_win(board, r, c, player):
+                    ctx['fatal'] = 1          # 成五 = 必杀步（新字段）
+                    score = self._leaf_score(board, branch, 'win', player, ctx_branch)
+                    branch_state = self._leaf_forced_state(ctx_branch, player, main_player)   # player 视角
+                    new_branch_state = 1 if branch_state == 1 else 0
+                    cw = 1 if branch_state == 1 else 0
                     cl = 0
-                    c_total = 0
-                    for (reply_path_w, or_, oc, ow) in opp_kept:
-                        if board[or_][oc] != EMPTY:
-                            continue
-                        opp_is_tactical = (or_, oc) in opp_tactical_points
-                        cost_weight = ow if opp_is_tactical else self._pattern_temperature_weight(opp, or_, oc)
-                        temp2 = temp_after - self._path_temperature_cost(
-                            cost_weight, opp_is_tactical, ctx['tactical_count'], temp_after)
-                        ctx_b = self._make_ctx(board, opp, main_player, ow, opp_cand_ws,
-                                               cand_pts=opp_pts, temp=temp2, depth=len(branch))
-                        ctx_b['tactical_count'] = self._advance_tactical_count(
-                            ctx['tactical_count'], opp_is_tactical)
-                        self._prepare_extension_step(ctx_b, board, opp, temp_after, opp_is_tactical,
-                                                     self._extension_state(ctx_branch, tree_node))
-                        board[or_][oc] = opp
-                        branch.append((or_, oc, opp, ow))
-                        ctx_branch.append(ctx_b)
-                        j_b = {}
-                        self.search.on_move(board, or_, oc, opp, journal=j_b, record_history=False)
-                        self._finish_extension_step(ctx_b, board, opp)
-                        reply_node = self._remember_position(board, branch)
-                        self._save_extension_state(reply_node, ctx_b)
-                        if reply_node is not None:
-                            reply_node['tactical_count'] = ctx_b['tactical_count']
-                        self._debug_step(reply_node, temp_after, temp2, ow,
-                                         opp_is_tactical, ctx_b['tactical_count'], cost_weight=cost_weight)
-                        opp_won = self._check_win(board, or_, oc, opp)
-                        ctx_b['fatal'] = 1 if (opp_won or self._has_forcing_threat(opp)) else 0
-                        if opp_won:
-                            child = self._leaf_score(board, branch, 'lose', player, ctx_branch)
-                            st = self._leaf_forced_state(ctx_branch, opp, main_player)  # opp 视角
-                            opp_states.append(st)
-                            self._store_cached_move(reply_node, child, st, 0, 1, 1, main_player)
-                            cw += 0
-                            cl += 1 if st == 1 else 0
-                            c_total += 1      # 对方应手子节点
-                            if trace:
-                                print('  ' * indent + '   -> B应%s%d LOSE %g' % ('ABCDEFGHIJKLMNO'[oc], or_ + 1, child))
-                        else:
-                            # 回本方待走入口，统一处理预算及可选最低根深度。
-                            child, st, cw2, cl2, ct2, new_st, next_states = self._recursive(board, player, opp, main_player, temp2, branch, ctx_branch, cache, trace, indent + 1, path_w=reply_path_w)
-                            opp_states.append(-st)   # 递归返回 player 视角 → 投影到 opp 视角
-                            grandchild_states.extend(next_states)
-                            cw += cw2
-                            cl += cl2
-                            c_total += ct2        # 递归子节点及其子树
-                        self.search.restore(j_b)
-                        branch.pop()
-                        ctx_branch.pop()
-                        board[or_][oc] = EMPTY
-                        opp_weighted.append((reply_path_w, child))
-                        if opp_states[-1] == 1:
-                            # 对方已有硬胜应手，本方该落子必败，直接计-1000。
-                            self._mark_state_cut(tree_node, 'opponent_winning_reply')
-                            break
-                    score = self._weighted_average(opp_weighted)
-                    # 对方最优应手决定硬胜败；局部机会/风险只取直接子/孙节点。
-                    opp_states = self._pending_state(tree_node, opp_states)
-                    opp_layer = self._merge_fatal_states(opp_states)
-                    # opp 应手层聚合判定计入"判定节点数"（统一 main 视角：opp 必胜=main 败）
-                    if opp_layer == 1:
-                        cl += 1
-                    elif opp_layer == -1:
-                        cw += 1
-                    c_total += 1          # 该候选子节点本身（应手层聚合节点，含未判定）
-                    new_branch_state = self._merge_child_states(opp_states, grandchild_states)
+                    c_total = 1              # 该候选子节点本身
+                    if trace:
+                        print('  ' * indent + '   -> WIN %g' % score)
+                elif self._temperature_exhausted(board, opp, temp_after, ctx['tactical_count'],
+                                                   self._resume_blocked(tree_node, player),
+                                                   ctx['extension_state'][0], depth=len(branch)):
+                    # 普通候选或实验战术免费额度耗尽时，在当前盘面结算预算叶子。
+                    ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
+                    score = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
+                                              opp, temp_after, candidate_path_w)
+                    branch_state = new_branch_state = 0
+                    cw = cl = 0
+                    c_total = 1
+                    if trace:
+                        print('  ' * indent + '   -> 本方落子后温度尽 leaf=%g' % score)
+                else:
+                    if tree_node is not None:
+                        tree_node['frontier'] = None  # 旧末端已展开，新欠温记在新末端。
+                    # 仅保留实验上下文特征，不作为胜败种子的门槛。
+                    ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
+                    # 对方应手与本方规则对称：战术保留分批资格，普通候选最多4点。
+                    opp_pts = self._candidate_points(board, opp, 5, plies=len(branch))
+                    if not opp_pts:
+                        proof_score = self._no_defense_leaf(board, tree_node, branch, ctx_branch,
+                            main_player, opp, temp_after, candidate_path_w)
+                        if proof_score is None:
+                            score = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
+                                                      opp, temp_after, candidate_path_w)
+                        branch_state = new_branch_state = 1 if proof_score is not None else 0
+                        if proof_score is not None:
+                            score = proof_score
+                        cw, cl = int(proof_score is not None), 0
+                        c_total = 1          # 无解叶子或普通无应手末端
+                    else:
+                        _, opp_tactical_points = self._tactical_result(board, opp)
+                        opp_cand_ws = [x[2] for x in opp_pts]
+                        # 本方绝对路径权重只乘一次对方本步质量，不重复累计前缀。
+                        opp_raw = []
+                        for (or_, oc, ow) in opp_pts:
+                            oq = self._step_quality(ow, opp_cand_ws)
+                            opp_raw.append((candidate_path_w * oq, or_, oc, ow))
+                        opp_kept = self._prune_branches(opp_raw)
+                        opp_kept = self._cache_edges(board, tree_node, opp, opp_kept, temp_after, main_player)
+                        opp_weighted = []
+                        opp_states = []          # 直接对方应手的硬状态（opp 视角）
+                        grandchild_states = []   # 本方直接下一手的状态，不收集更深层败点
+                        cw = 0
+                        cl = 0
+                        c_total = 0
+                        for (reply_path_w, or_, oc, ow) in opp_kept:
+                            if board[or_][oc] != EMPTY:
+                                continue
+                            opp_is_tactical = (or_, oc) in opp_tactical_points
+                            cost_weight = ow if opp_is_tactical else self._pattern_temperature_weight(opp, or_, oc)
+                            temp2 = temp_after - self._path_temperature_cost(
+                                cost_weight, opp_is_tactical, ctx['tactical_count'], temp_after)
+                            ctx_b = self._make_ctx(board, opp, main_player, ow, opp_cand_ws,
+                                                   cand_pts=opp_pts, temp=temp2, depth=len(branch))
+                            ctx_b['tactical_count'] = self._advance_tactical_count(
+                                ctx['tactical_count'], opp_is_tactical)
+                            self._prepare_extension_step(ctx_b, board, opp, temp_after, opp_is_tactical,
+                                                         self._extension_state(ctx_branch, tree_node))
+                            board[or_][oc] = opp
+                            branch.append((or_, oc, opp, ow))
+                            ctx_branch.append(ctx_b)
+                            j_b = {}
+                            try:
+                                self.search.on_move(board, or_, oc, opp, journal=j_b, record_history=False)
+                                self._finish_extension_step(ctx_b, board, opp)
+                                reply_node = self._remember_position(board, branch)
+                                self._save_extension_state(reply_node, ctx_b)
+                                if reply_node is not None:
+                                    reply_node['tactical_count'] = ctx_b['tactical_count']
+                                self._debug_step(reply_node, temp_after, temp2, ow,
+                                                 opp_is_tactical, ctx_b['tactical_count'], cost_weight=cost_weight)
+                                opp_won = self._check_win(board, or_, oc, opp)
+                                ctx_b['fatal'] = 1 if (opp_won or self._has_forcing_threat(opp)) else 0
+                                if opp_won:
+                                    child = self._leaf_score(board, branch, 'lose', player, ctx_branch)
+                                    st = self._leaf_forced_state(ctx_branch, opp, main_player)  # opp 视角
+                                    opp_states.append(st)
+                                    self._store_cached_move(reply_node, child, st, 0, 1, 1, main_player)
+                                    cw += 0
+                                    cl += 1 if st == 1 else 0
+                                    c_total += 1      # 对方应手子节点
+                                    if trace:
+                                        print('  ' * indent + '   -> B应%s%d LOSE %g' % ('ABCDEFGHIJKLMNO'[oc], or_ + 1, child))
+                                else:
+                                    # 回本方待走入口，统一处理预算及可选最低根深度。
+                                    child, st, cw2, cl2, ct2, new_st, next_states = self._recursive(board, player, opp, main_player, temp2, branch, ctx_branch, cache, trace, indent + 1, path_w=reply_path_w)
+                                    opp_states.append(-st)   # 递归返回 player 视角 → 投影到 opp 视角
+                                    grandchild_states.extend(next_states)
+                                    cw += cw2
+                                    cl += cl2
+                                    c_total += ct2        # 递归子节点及其子树
+                            finally:
+                                self.search.restore(j_b)
+                                branch.pop()
+                                ctx_branch.pop()
+                                board[or_][oc] = EMPTY
+                            opp_weighted.append((reply_path_w, child))
+                            if opp_states[-1] == 1:
+                                # 对方已有硬胜应手，本方该落子必败，直接计-1000。
+                                self._mark_state_cut(tree_node, 'opponent_winning_reply')
+                                break
+                        score = self._weighted_average(opp_weighted)
+                        # 对方最优应手决定硬胜败；局部机会/风险只取直接子/孙节点。
+                        opp_states = self._pending_state(tree_node, opp_states)
+                        opp_layer = self._merge_fatal_states(opp_states)
+                        # opp 应手层聚合判定计入"判定节点数"（统一 main 视角：opp 必胜=main 败）
+                        if opp_layer == 1:
+                            cl += 1
+                        elif opp_layer == -1:
+                            cw += 1
+                        c_total += 1          # 该候选子节点本身（应手层聚合节点，含未判定）
+                        new_branch_state = self._merge_child_states(opp_states, grandchild_states)
+                        branch_state = self._state_forced(new_branch_state)
+                # 旧温度叶子可能在父层聚合出 +2/-2；把软态回写到该盘面，
+                # 下一回合换根时与 state=0 共用续推策略。
+                score = self._hard_score(new_branch_state, player, main_player, score)
+                self._update_frontier(tree_node, score=score, state=new_branch_state)
+                self._store_cached_move(tree_node, score, new_branch_state, cw, cl, c_total,
+                                        main_player)
+                if tree_node is not None:
+                    new_branch_state = tree_node['move_result']['state']
                     branch_state = self._state_forced(new_branch_state)
-            # 旧温度叶子可能在父层聚合出 +2/-2；把软态回写到该盘面，
-            # 下一回合换根时与 state=0 共用续推策略。
-            score = self._hard_score(new_branch_state, player, main_player, score)
-            self._update_frontier(tree_node, score=score, state=new_branch_state)
-            self._store_cached_move(tree_node, score, new_branch_state, cw, cl, c_total,
-                                    main_player)
-            if tree_node is not None:
-                new_branch_state = tree_node['move_result']['state']
-                branch_state = self._state_forced(new_branch_state)
-                score = tree_node['move_result']['score']
-            self.search.restore(j_w)
-            branch.pop()
-            ctx_branch.pop()
-            board[r][c] = EMPTY
+                    score = tree_node['move_result']['score']
+            finally:
+                self.search.restore(j_w)
+                branch.pop()
+                ctx_branch.pop()
+                board[r][c] = EMPTY
             if trace:
                 print('  ' * indent + '    branch=%g' % score)
             weighted.append((candidate_path_w, score))
@@ -1899,40 +2026,106 @@ class DeepSearch:
 
     def rank_candidates(self, board, points, player, trace=False, *, complete_scores=False):
         """当前真实根上复用已完成计算；真实落子前移树，显式重建清空树。"""
-        if not trace and self._root_pass is None:
+        if not isinstance(points, (dict, list)):
+            return []
+        # 必须先按内容核验入口局面，再进入排序/根VCF等可能读取键的逻辑。
+        self._key_sync_active = False
+        self._key_board = None
+        root_key = self._position_key(board)
+        # 换根前保存的是模拟层的 ECD 结果。即使候选坐标相同，也不能复用为根证明。
+        if (self._root_vcf is not None and self._tree_root is not None
+                and self._tree_root.get('selection_reason') != 'my-vcf-proof'):
+            self.clear_search_cache()
+        weighted = points.items() if isinstance(points, dict) else ((p, 60.) for p in points)
+        ordered = self._ordered_candidates(board, player,
+            [(r, c, w) for (r, c), w in weighted if board[r][c] == EMPTY])
+        requested = tuple((r, c, player, w) for r, c, w in ordered)
+        old = self._tree_root
+        compatible = (old is not None and old['board'] == root_key
+                      and old['edges'] is not None
+                      and tuple(edge[:4] for edge in old['edges']) == requested)
+        if compatible and not trace and self._root_pass is None:
             cached = self.cached_turn(board, player)
             if cached is not None:
+                self.last_temperature_kind = 'continuation'
                 return cached[2]
-        self._begin_search_cache(board, trace)
+        self._pending_verified_key = root_key
         try:
+            self._begin_search_cache(board, trace)
+        finally:
+            self._pending_verified_key = None
+        persistent = self._reuse_active
+        self.search._position_bits = root_key
+        self._key_board = board
+        self._key_sync_active = True
+        if not persistent and (trace or self._local_batch_tree):
+            # 追踪和记录沿用正式分批规则；调用结束后丢弃本次建树。
+            self._reuse_active = True
+            self._tree_root = self._new_tree_node(root_key)
+            self._cache_positions = {self._tree_root['board']: self._tree_root}
+            self._cache_paths = {(): self._tree_root}
+        try:
+            temperature = self._initial_temperature()
             node = self._tree_root if self._reuse_active else None
             if node is not None:
-                node['mover'] = 3-player
-                if node['main_player'] not in (None, player):
-                    self._tree_root = node = self._new_tree_node(self._position_key(board))
-                    node['mover'] = 3-player
+                frontier = node['frontier']
+                inherit_debt = (node is old and node['main_player'] == player
+                                and node['edges'] is None and frontier is not None
+                                and frontier['before_move'] and not frontier['terminal'])
+                if (node['main_player'] not in (None, player)
+                        or (node is old and not compatible and not inherit_debt)):
+                    self._tree_root = node = self._new_tree_node(root_key)
+                    node['gear_context'] = self.search._gear_context()
                     self._cache_positions = {node['board']: node}
                     self._cache_paths = {(): node}
-                weighted = points.items() if isinstance(points, dict) else ((p, 60.) for p in points)
-                ordered = self._ordered_candidates(board, player,
-                    [(r, c, w) for (r, c), w in weighted if board[r][c] == EMPTY])
+                    self._cold_results = {}
+                node['mover'] = 3-player
+                if self._debug_observer is not None:
+                    self._debug_emit('root', node, epoch=self._tree_epoch)
+                if inherit_debt:
+                    temperature = self._resume_temperature(node, player, frontier['temperature'],
+                                                           depth=0, before_move=True)
+                    self.last_temperature_kind = 'continuation'
+                    if self._temperature_exhausted(
+                            board, player, temperature, node['tactical_count'],
+                            self._resume_blocked(node, player, before_move=True),
+                            self._extension_state(node=node)[0], depth=0):
+                        # 旧叶子仍欠温：只将原位静态估值用于本次显式候选，不建立虚假落子边。
+                        value = node['move_result']
+                        if value is None or node['continued_epoch'] != self._tree_epoch:
+                            score = self._cutoff_leaf(board, node, [], [], player, player,
+                                temperature, frontier['path_weight'], before_move=True)
+                            self._store_cached_move(node, score, self.STATE_NONE, 0, 0, 1, player)
+                            value = node['move_result']
+                        result = [self._candidate_result(r, c, value['score']) for r, c, _w in ordered]
+                        self._refresh_root_contribution_report(result)
+                        return result
                 items = [(1.0, r, c, w) for r, c, w in ordered]
-                selected = self._cache_edges(board, node, player, items, self._initial_temperature(), player)
+                selected = self._cache_edges(board, node, player, items, temperature, player)
                 points = ({(r, c): w for _q, r, c, w in selected}
                           if isinstance(points, dict) else [(r, c) for _q, r, c, _w in selected])
             result = self._rank_candidates_impl(board, points, player, trace,
-                                              complete_scores=complete_scores)
+                complete_scores=complete_scores, temperature=temperature)
             if node is not None:
                 self._aggregate_cached_move(node, player)
             self._refresh_root_contribution_report(result)
             return result
+        except BaseException:
+            if persistent:
+                self.clear_search_cache()
+            raise
         finally:
+            if not persistent:
+                self._tree_root = old
             self._reuse_active = False
             self._cache_positions = {}
             self._cache_paths = {}
             self._cold_results = None
+            self._key_sync_active = False
+            self._key_board = None
 
-    def _rank_candidates_impl(self, board, points, player, trace=False, *, complete_scores=False):
+    def _rank_candidates_impl(self, board, points, player, trace=False, *,
+                              complete_scores=False, temperature=None):
         """单遍按序搜索：硬态直接定分，其他节点才作加权估值，不重开补分遍。
 
         complete_scores保留调用接口；硬态±1000本身就是完整分，不要求展开所有后代。
@@ -1942,7 +2135,8 @@ class DeepSearch:
             return self._rank_candidates_pass(board, points, player, trace)
         self._root_pass = {'mode': 'full', 'proof': {}, 'complete': {}, 'leaves': {},
             'incomplete': set(), 'partial_roots': set(), 'stack': [],
-            'root': None, 'memo_leaves': False, 't0': self._initial_temperature()}
+            'root': None, 'memo_leaves': False,
+            't0': self._initial_temperature() if temperature is None else temperature}
         try:
             return self._rank_candidates_pass(board, points, player, trace)
         finally:
@@ -1960,7 +2154,7 @@ class DeepSearch:
         if isinstance(points, dict):
             cands = list(points.keys())
         elif isinstance(points, list):
-            cands = points
+            cands = list(points)
         else:
             cands = []
         if not cands:
@@ -1973,7 +2167,7 @@ class DeepSearch:
         opp = 3 - player
         main_player = player
         results = []
-        tactical_points = self._tactical_points(board, player)
+        tactical_reason, tactical_points = self._tactical_result(board, player)
         for (r, c) in cands:
             if context is not None:
                 context['root'] = (r, c)
@@ -1984,9 +2178,8 @@ class DeepSearch:
             entry_node = self._position_node(board)
             entry_temp = self._resume_temperature(entry_node, player, t0, depth=0, before_move=True)
             tactical_count = self._tactical_count([], entry_node)
-            direct_win = (self.TACTICAL_FREE_PLIES is not None
-                          and self._tactical_result(board, player)[0] == 'my-five'
-                          and is_tactical)
+            direct_win = is_tactical and (tactical_reason == 'my-vcf-proof' or
+                         (self.TACTICAL_FREE_PLIES is not None and tactical_reason == 'my-five'))
             if (not direct_win and
                     (self._extension_limit_reached(self._extension_state([], entry_node)[0])
                      or entry_temp <= 0 and (self._resume_blocked(entry_node, player, before_move=True)
@@ -2015,145 +2208,153 @@ class DeepSearch:
             branch = [(r, c, player, w)]
             ctx_branch = [ctx]
             j_w = {}
-            self.search.on_move(board, r, c, player, journal=j_w, record_history=False)
-            self._finish_extension_step(ctx, board, player)
-            tree_node = self._remember_position(board, branch)
-            self._save_extension_state(tree_node, ctx)
-            if tree_node is not None:
-                tree_node['tactical_count'] = ctx['tactical_count']
-            temp_after = entry_temp - self._path_temperature_cost(cost_weight, is_tactical, tactical_count, entry_temp)
-            self._debug_step(tree_node, entry_temp, temp_after, w, is_tactical, ctx['tactical_count'],
-                             cost_weight=cost_weight)
-            temp_after = self._resume_temperature(tree_node, player, temp_after, depth=len(branch))
-            if trace:
-                print('== cand: %s%d w=%g' % ('ABCDEFGHIJKLMNO'[c], r + 1, w))
-            if self._check_win(board, r, c, player):
-                ctx['fatal'] = 1          # 成五 = 必杀步（新字段）
-                val = self._leaf_score(board, branch, 'win', player, ctx_branch)
-                root_state = self._leaf_forced_state(ctx_branch, player, main_player)   # player 视角
-                new_root_state = 1 if root_state == 1 else 0
-                cw, cl = (1, 0) if root_state == 1 else (0, 0)
-                c_total = 1              # 该候选根子节点本身
-                if trace:
-                    print('   -> direct WIN %g' % val)
-            elif self._temperature_exhausted(board, opp, temp_after, ctx['tactical_count'],
-                                               self._resume_blocked(tree_node, player),
-                                               ctx['extension_state'][0], depth=len(branch)):
-                # 根层与递归同源：按下一方是否命中战术直接取点分支决定续推。
-                ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
-                val = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
-                                          opp, temp_after, 1.0)
-                root_state = new_root_state = 0
-                cw = cl = 0
-                c_total = 1
-            else:
+            try:
+                self.search.on_move(board, r, c, player, journal=j_w, record_history=False)
+                self._finish_extension_step(ctx, board, player)
+                tree_node = self._remember_position(board, branch)
+                self._save_extension_state(tree_node, ctx)
                 if tree_node is not None:
-                    tree_node['frontier'] = None  # 旧末端已展开，新欠温记在新末端。
-                # 仅保留实验上下文特征，不作为胜败种子的门槛。
-                ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
-                # 对方应手与本方规则对称：战术保留分批资格，普通候选最多4点。
-                opp_pts = self._candidate_points(board, opp, 5, plies=len(branch))
-                if not opp_pts:
-                    proof_score = self._no_defense_leaf(board, tree_node, branch, ctx_branch,
-                        main_player, opp, temp_after, 1.)
-                    if proof_score is None:
-                        val = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
-                                                  opp, temp_after, 1.0)
-                    root_state = new_root_state = 1 if proof_score is not None else 0
-                    if proof_score is not None:
-                        val = proof_score
-                    cw, cl = int(proof_score is not None), 0
-                    c_total = 1          # 无解叶子或普通无应手末端
+                    tree_node['tactical_count'] = ctx['tactical_count']
+                temp_after = entry_temp - self._path_temperature_cost(cost_weight, is_tactical, tactical_count, entry_temp)
+                self._debug_step(tree_node, entry_temp, temp_after, w, is_tactical, ctx['tactical_count'],
+                                 cost_weight=cost_weight)
+                temp_after = self._resume_temperature(tree_node, player, temp_after, depth=len(branch))
+                if trace:
+                    print('== cand: %s%d w=%g' % ('ABCDEFGHIJKLMNO'[c], r + 1, w))
+                if self._check_win(board, r, c, player):
+                    ctx['fatal'] = 1          # 成五 = 必杀步（新字段）
+                    val = self._leaf_score(board, branch, 'win', player, ctx_branch)
+                    root_state = self._leaf_forced_state(ctx_branch, player, main_player)   # player 视角
+                    new_root_state = 1 if root_state == 1 else 0
+                    cw, cl = (1, 0) if root_state == 1 else (0, 0)
+                    c_total = 1              # 该候选根子节点本身
+                    if trace:
+                        print('   -> direct WIN %g' % val)
+                elif tactical_reason == 'my-vcf-proof' and is_tactical:
+                    val = self.WIN_SCORE
+                    root_state = new_root_state = self.STATE_WIN
+                    cw, cl, c_total = 1, 0, 1
+                elif self._temperature_exhausted(board, opp, temp_after, ctx['tactical_count'],
+                                                   self._resume_blocked(tree_node, player),
+                                                   ctx['extension_state'][0], depth=len(branch)):
+                    # 根层与递归同源：按下一方是否命中战术直接取点分支决定续推。
+                    ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
+                    val = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
+                                              opp, temp_after, 1.0)
+                    root_state = new_root_state = 0
+                    cw = cl = 0
+                    c_total = 1
                 else:
-                    opp_tactical_points = self._tactical_points(board, opp)
-                    opp_cand_ws = [x[2] for x in opp_pts]
-                    # 对方应手分支：按路径质量权重剪枝 + 本层加权均值（不取 min）
-                    opp_raw = []
-                    for (or_, oc, ow) in opp_pts:
-                        oq = self._step_quality(ow, opp_cand_ws)
-                        opp_raw.append((oq, or_, oc, ow))
-                    opp_kept = self._prune_branches(opp_raw)
-                    opp_kept = self._cache_edges(board, tree_node, opp, opp_kept, temp_after, main_player)
-                    opp_weighted = []
-                    opp_states = []          # 根层直接对方应手的硬状态（opp 视角）
-                    grandchild_states = []   # 根候选方下一手各落点的状态
-                    cw = 0
-                    cl = 0
-                    c_total = 0
-                    for (oq, or_, oc, ow) in opp_kept:
-                        if board[or_][oc] != EMPTY:
-                            continue
-                        opp_is_tactical = (or_, oc) in opp_tactical_points
-                        cost_weight = ow if opp_is_tactical else self._pattern_temperature_weight(opp, or_, oc)
-                        temp2 = temp_after - self._path_temperature_cost(
-                            cost_weight, opp_is_tactical, ctx['tactical_count'], temp_after)
-                        ctx_b = self._make_ctx(board, opp, main_player, ow, opp_cand_ws,
-                                               cand_pts=opp_pts, temp=temp2, depth=len(branch))
-                        ctx_b['tactical_count'] = self._advance_tactical_count(
-                            ctx['tactical_count'], opp_is_tactical)
-                        self._prepare_extension_step(ctx_b, board, opp, temp_after, opp_is_tactical,
-                                                     self._extension_state(ctx_branch, tree_node))
-                        board[or_][oc] = opp
-                        branch.append((or_, oc, opp, ow))
-                        ctx_branch.append(ctx_b)
-                        j_b = {}
-                        self.search.on_move(board, or_, oc, opp, journal=j_b, record_history=False)
-                        self._finish_extension_step(ctx_b, board, opp)
-                        reply_node = self._remember_position(board, branch)
-                        self._save_extension_state(reply_node, ctx_b)
-                        if reply_node is not None:
-                            reply_node['tactical_count'] = ctx_b['tactical_count']
-                        self._debug_step(reply_node, temp_after, temp2, ow,
-                                         opp_is_tactical, ctx_b['tactical_count'], cost_weight=cost_weight)
-                        opp_won = self._check_win(board, or_, oc, opp)
-                        ctx_b['fatal'] = 1 if (opp_won or self._has_forcing_threat(opp)) else 0
-                        if opp_won:
-                            child = self._leaf_score(board, branch, 'lose', player, ctx_branch)
-                            st = self._leaf_forced_state(ctx_branch, opp, main_player)
-                            opp_states.append(st)
-                            self._store_cached_move(reply_node, child, st, 0, 1, 1, main_player)
-                            cl += 1 if st == 1 else 0      # opp 必胜 → main 必败节点
-                            c_total += 1                  # 对方应手子节点
-                            if trace:
-                                print('   -> B resp %s%d LOSE %g' % ('ABCDEFGHIJKLMNO'[oc], or_ + 1, child))
-                        else:
-                            # 回本方待走入口；最低深度不能在每个旧叶子重新领取。
-                            child, st, cw2, cl2, ct2, new_st, next_states = self._recursive(board, player, opp, main_player, temp2, branch, ctx_branch, cache, trace, 1, path_w=oq)
-                            opp_states.append(-st)   # 递归返回 player 视角 → 投影到 opp 视角
-                            grandchild_states.extend(next_states)
-                            cw += cw2
-                            cl += cl2
-                            c_total += ct2              # 递归子节点及其子树
-                        self.search.restore(j_b)
-                        branch.pop()
-                        ctx_branch.pop()
-                        board[or_][oc] = EMPTY
-                        opp_weighted.append((oq, child))
-                        if opp_states[-1] == 1:
-                            self._mark_state_cut(tree_node, 'opponent_winning_reply')
-                            break
-                    val = self._weighted_average(opp_weighted)
-                    opp_states = self._pending_state(tree_node, opp_states)
-                    opp_layer = self._merge_fatal_states(opp_states)
-                    if opp_layer == 1:
-                        cl += 1              # opp 层聚合：opp 必胜 → main 必败节点
-                    elif opp_layer == -1:
-                        cw += 1              # opp 层聚合：opp 必败 → main 必胜节点
-                    c_total += 1              # 该候选根子节点本身（应手层聚合节点，含未判定）
-                    new_root_state = self._merge_child_states(opp_states, grandchild_states)
+                    if tree_node is not None:
+                        tree_node['frontier'] = None  # 旧末端已展开，新欠温记在新末端。
+                    # 仅保留实验上下文特征，不作为胜败种子的门槛。
+                    ctx['fatal'] = 1 if self._has_forcing_threat(player) else 0
+                    # 对方应手与本方规则对称：战术保留分批资格，普通候选最多4点。
+                    opp_pts = self._candidate_points(board, opp, 5, plies=len(branch))
+                    if not opp_pts:
+                        proof_score = self._no_defense_leaf(board, tree_node, branch, ctx_branch,
+                            main_player, opp, temp_after, 1.)
+                        if proof_score is None:
+                            val = self._cutoff_leaf(board, tree_node, branch, ctx_branch, player,
+                                                      opp, temp_after, 1.0)
+                        root_state = new_root_state = 1 if proof_score is not None else 0
+                        if proof_score is not None:
+                            val = proof_score
+                        cw, cl = int(proof_score is not None), 0
+                        c_total = 1          # 无解叶子或普通无应手末端
+                    else:
+                        _, opp_tactical_points = self._tactical_result(board, opp)
+                        opp_cand_ws = [x[2] for x in opp_pts]
+                        # 对方应手分支：按路径质量权重剪枝 + 本层加权均值（不取 min）
+                        opp_raw = []
+                        for (or_, oc, ow) in opp_pts:
+                            oq = self._step_quality(ow, opp_cand_ws)
+                            opp_raw.append((oq, or_, oc, ow))
+                        opp_kept = self._prune_branches(opp_raw)
+                        opp_kept = self._cache_edges(board, tree_node, opp, opp_kept, temp_after, main_player)
+                        opp_weighted = []
+                        opp_states = []          # 根层直接对方应手的硬状态（opp 视角）
+                        grandchild_states = []   # 根候选方下一手各落点的状态
+                        cw = 0
+                        cl = 0
+                        c_total = 0
+                        for (oq, or_, oc, ow) in opp_kept:
+                            if board[or_][oc] != EMPTY:
+                                continue
+                            opp_is_tactical = (or_, oc) in opp_tactical_points
+                            cost_weight = ow if opp_is_tactical else self._pattern_temperature_weight(opp, or_, oc)
+                            temp2 = temp_after - self._path_temperature_cost(
+                                cost_weight, opp_is_tactical, ctx['tactical_count'], temp_after)
+                            ctx_b = self._make_ctx(board, opp, main_player, ow, opp_cand_ws,
+                                                   cand_pts=opp_pts, temp=temp2, depth=len(branch))
+                            ctx_b['tactical_count'] = self._advance_tactical_count(
+                                ctx['tactical_count'], opp_is_tactical)
+                            self._prepare_extension_step(ctx_b, board, opp, temp_after, opp_is_tactical,
+                                                         self._extension_state(ctx_branch, tree_node))
+                            board[or_][oc] = opp
+                            branch.append((or_, oc, opp, ow))
+                            ctx_branch.append(ctx_b)
+                            j_b = {}
+                            try:
+                                self.search.on_move(board, or_, oc, opp, journal=j_b, record_history=False)
+                                self._finish_extension_step(ctx_b, board, opp)
+                                reply_node = self._remember_position(board, branch)
+                                self._save_extension_state(reply_node, ctx_b)
+                                if reply_node is not None:
+                                    reply_node['tactical_count'] = ctx_b['tactical_count']
+                                self._debug_step(reply_node, temp_after, temp2, ow,
+                                                 opp_is_tactical, ctx_b['tactical_count'], cost_weight=cost_weight)
+                                opp_won = self._check_win(board, or_, oc, opp)
+                                ctx_b['fatal'] = 1 if (opp_won or self._has_forcing_threat(opp)) else 0
+                                if opp_won:
+                                    child = self._leaf_score(board, branch, 'lose', player, ctx_branch)
+                                    st = self._leaf_forced_state(ctx_branch, opp, main_player)
+                                    opp_states.append(st)
+                                    self._store_cached_move(reply_node, child, st, 0, 1, 1, main_player)
+                                    cl += 1 if st == 1 else 0      # opp 必胜 → main 必败节点
+                                    c_total += 1                  # 对方应手子节点
+                                    if trace:
+                                        print('   -> B resp %s%d LOSE %g' % ('ABCDEFGHIJKLMNO'[oc], or_ + 1, child))
+                                else:
+                                    # 回本方待走入口；最低深度不能在每个旧叶子重新领取。
+                                    child, st, cw2, cl2, ct2, new_st, next_states = self._recursive(board, player, opp, main_player, temp2, branch, ctx_branch, cache, trace, 1, path_w=oq)
+                                    opp_states.append(-st)   # 递归返回 player 视角 → 投影到 opp 视角
+                                    grandchild_states.extend(next_states)
+                                    cw += cw2
+                                    cl += cl2
+                                    c_total += ct2              # 递归子节点及其子树
+                            finally:
+                                self.search.restore(j_b)
+                                branch.pop()
+                                ctx_branch.pop()
+                                board[or_][oc] = EMPTY
+                            opp_weighted.append((oq, child))
+                            if opp_states[-1] == 1:
+                                self._mark_state_cut(tree_node, 'opponent_winning_reply')
+                                break
+                        val = self._weighted_average(opp_weighted)
+                        opp_states = self._pending_state(tree_node, opp_states)
+                        opp_layer = self._merge_fatal_states(opp_states)
+                        if opp_layer == 1:
+                            cl += 1              # opp 层聚合：opp 必胜 → main 必败节点
+                        elif opp_layer == -1:
+                            cw += 1              # opp 层聚合：opp 必败 → main 必胜节点
+                        c_total += 1              # 该候选根子节点本身（应手层聚合节点，含未判定）
+                        new_root_state = self._merge_child_states(opp_states, grandchild_states)
+                        root_state = self._state_forced(new_root_state)
+                val = self._hard_score(new_root_state, player, main_player, val)
+                self._update_frontier(tree_node, score=val, state=new_root_state)
+                self._store_cached_move(tree_node, val, new_root_state, cw, cl, c_total,
+                                        main_player)
+                if tree_node is not None:
+                    new_root_state = tree_node['move_result']['state']
                     root_state = self._state_forced(new_root_state)
-            val = self._hard_score(new_root_state, player, main_player, val)
-            self._update_frontier(tree_node, score=val, state=new_root_state)
-            self._store_cached_move(tree_node, val, new_root_state, cw, cl, c_total,
-                                    main_player)
-            if tree_node is not None:
-                new_root_state = tree_node['move_result']['state']
-                root_state = self._state_forced(new_root_state)
-                val = tree_node['move_result']['score']
-            self.search.restore(j_w)
-            branch.pop()
-            ctx_branch.pop()
-            board[r][c] = EMPTY
+                    val = tree_node['move_result']['score']
+            finally:
+                self.search.restore(j_w)
+                branch.pop()
+                ctx_branch.pop()
+                board[r][c] = EMPTY
             # 必胜/必败只取候选根节点的聚合结论；根节点本身不重复计入比例。
             # 未定时保留兼容统计，但比例不参与排序。
             # 分母为全部子节点数（含未判定），不是仅胜败子节点数。
@@ -2171,6 +2372,11 @@ class DeepSearch:
             if new_root_state == self.STATE_WIN:
                 self._mark_state_cut(entry_node, 'winning_root')
                 break
+            if len(results) == len(cands) and all(row['state'] == self.STATE_LOSE for row in results):
+                extra = self._open_pending_root_batch(entry_node)
+                cands.extend((r, c) for r, c, _p, _w, _t, _q in extra)
+                if isinstance(points, dict):
+                    points.update({(r, c): w for r, c, _p, w, _t, _q in extra})
         results.sort(key=lambda x: self._pick_key_state(x.get('state'), x.get('score', 0.0)),
                      reverse=True)
         if trace:

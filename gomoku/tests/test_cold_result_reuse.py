@@ -26,7 +26,7 @@ class ColdResultReuseTest(unittest.TestCase):
         def snapshot():
             search = engine.search
             return copy.deepcopy((board, engine.moves, search.sb, search.sw,
-                search._direction_levels, search.zero_history, search.zero_active, search.gear))
+                search._direction_levels, search.gear_progress, search._gear_active, search.gear))
 
         def candidates(position, turn, n=5, plies=0):
             calls.append((deep._position_key(position), turn))
@@ -215,7 +215,7 @@ class ColdResultReuseTest(unittest.TestCase):
                      (BLACK, WHITE, BLACK, 2., .8, 6),
                      (BLACK, WHITE, BLACK, 2., 1., 8)]:
             self.assertNotEqual(key, deep._cold_result_key(board, *args))
-        deep.search.zero_history[BLACK].append(1)
+        deep.search._advance_gear_progress(BLACK, 1)
         self.assertNotEqual(key, deep._cold_result_key(board, BLACK, WHITE, BLACK, 2., 1., 6))
         deep._root_pass = {'mode': 'proof', 't0': 20.}
         self.assertIsNone(deep._cold_result_key(board, BLACK, WHITE, BLACK, 2., 1., 6))
