@@ -1,26 +1,13 @@
-# -*- coding: utf-8 -*-
-"""普通候选 D（v1.15.0）内部宽度、根层一致、权重与回滚定向检查。
-
-v1.15.0 起普通入口由 `ordinary_selector.select_candidates` 统一生成：
-五档配额只决定攻防角色倾向，最终合榜最多 4 点；权重取强侧
-max（精筛 TYPE_SCORE 部分含 a1/a2 倍率，潜力按新威胁单独加分），
-不再使用固定 2 攻 2 防、旧 Δ 或召回补位。
-
-冻结盘面 SYM_STONES / M10 来自本目录既有普通候选回归，均为真实小棋谱。
-"""
+"""普通叫权宽度、顺序、权重和真实回滚。"""
 import copy
 import unittest
 from unittest.mock import patch
 
 from gomoku.core.deep_search import DeepSearch
 from gomoku.core.engine import Engine
-from gomoku.core.ordinary_selector import _potential_strength
+from gomoku.core.ordinary_selector import _ranked
 from gomoku.core.pattern import PatternAnalyzer
-from gomoku.core.search import (
-    GEAR_THREAT_POINTS, ORDINARY_A1_MULT, ORDINARY_A2_MULT,
-    ORDINARY_GEAR_PROFILE, ORDINARY_POTENTIAL_WEIGHT, SCORE_MAX,
-    TYPE_SCORE, Search,
-)
+from gomoku.core.search import BID_TENTHS, Search
 from gomoku.core.utils import empty_board, place, BLACK, WHITE
 
 SYM_STONES = [(5, 5, BLACK), (6, 7, BLACK), (4, 8, BLACK),
@@ -28,10 +15,6 @@ SYM_STONES = [(5, 5, BLACK), (6, 7, BLACK), (4, 8, BLACK),
 M10 = [(7, 7, BLACK), (6, 6, WHITE), (5, 5, BLACK), (6, 8, WHITE),
        (5, 6, BLACK), (7, 6, WHITE), (4, 6, BLACK), (8, 8, WHITE),
        (5, 8, BLACK), (6, 7, WHITE)]
-
-
-def clamp(weight):
-    return min(max(float(weight), 1.0), 100.0)
 
 
 def sym_board():
@@ -60,23 +43,6 @@ def ordinary_points(search, board, player):
     return search._ordinary_candidates(board, player, with_score=True)
 
 
-def refined_score(search, board, r, c, side, player):
-    """按 D 公式重算单侧精筛分，用于解释候选权重来源。"""
-    subtype = (search.sb if side == BLACK else search.sw)[r][c]
-    mode = 'dual' if search._dual_score(board, r, c) > 0 else (
-        'attack' if side == player else 'defend')
-    base = search._candidate_score(board, r, c, side, mode)
-    multiplier = (ORDINARY_A1_MULT if subtype in (5, 6, 7, 8)
-                  else ORDINARY_A2_MULT if subtype in (9, 10, 11, 12)
-                  else 1.0)
-    base += ((multiplier - 1.0) * TYPE_SCORE.get(subtype, 0.0)
-             / SCORE_MAX * 100.0)
-    strength = _potential_strength(search, board, r, c, side,
-                                   GEAR_THREAT_POINTS)
-    bonus = ORDINARY_POTENTIAL_WEIGHT * strength / 100.0
-    return min(100.0, base + bonus / SCORE_MAX * 100.0)
-
-
 class InternalCandidateWidthTest(unittest.TestCase):
 
     def test_black_white_symmetry_without_forcing_coordinates(self):
@@ -89,49 +55,27 @@ class InternalCandidateWidthTest(unittest.TestCase):
         self.assertEqual(sorted(weight for _r, _c, weight in black),
                          sorted(weight for _r, _c, weight in white))
 
-    def test_five_gear_quota_is_not_fixed_two_two(self):
-        for gear, quota in ORDINARY_GEAR_PROFILE.items():
-            self.assertEqual(sum(quota), 4)
+    def test_five_gears_allow_one_sided_candidates(self):
         board = empty_board()
         place(board, 7, 7, BLACK)
         search = make_search(board)
-        points = ordinary_points(search, board, WHITE)
-        # 只有黑表有可用候选；D 不会为凑满 (2,2) 制造白侧点。
-        self.assertEqual(ORDINARY_GEAR_PROFILE[search._ordinary_gear(WHITE)],
-                         (2, 2))
-        self.assertLess(len(points), 4)
-        self.assertGreater(len(points), 0)
+        self.assertEqual(BID_TENTHS, (8, 9, 10, 11, 12))
+        for gear in range(1, 6):
+            search.gear = {WHITE: gear, BLACK: 6-gear}
+            self.assertTrue(0 < len(ordinary_points(search, board, WHITE)) <= 4)
 
-    def test_strong_side_refined_weights_and_order(self):
-        """SYM_STONES 黑方 D 输出；期望来自 v1.15.0 实测与 269 例同构验收。"""
+    def test_strong_side_weights_and_order(self):
         board = sym_board()
         search = make_search(board)
-        got = ordinary_points(search, board, BLACK)
-        expected = [(5, 7, 45.19230769230769),
-                    (6, 6, 45.14423076923077),
-                    (5, 8, 43.07692307692308),
-                    (3, 7, 40.96153846153846)]
-        self.assertEqual([(r, c) for r, c, _w in got],
-                         [(r, c) for r, c, _w in expected])
-        for (r, c, weight), (_er, _ec, expected_weight) in zip(got, expected):
-            self.assertAlmostEqual(weight, expected_weight, places=12)
-            strong = max(refined_score(search, board, r, c, BLACK, BLACK),
-                         refined_score(search, board, r, c, WHITE, BLACK))
-            self.assertAlmostEqual(weight, clamp(strong), places=12)
-        weights = [weight for _r, _c, weight in got]
-        self.assertEqual(weights, sorted(weights, reverse=True))
+        self.assertEqual(ordinary_points(search, board, BLACK),
+                         [(5, 7, 368.), (9, 7, 368.), (5, 6, 352.), (9, 8, 352.)])
 
-    def test_attack_defense_overlap_uses_dual_raw_score_not_weak_blend(self):
+    def test_overlap_does_not_force_a_place_in_top_four(self):
         engine, board = replay(M10)
-        search = engine.search
-        point = (6, 4)
-        attack = refined_score(search, board, *point, BLACK, WHITE)
-        defense = refined_score(search, board, *point, WHITE, WHITE)
-        self.assertIsNotNone(attack)
-        self.assertIsNotNone(defense)
-        points = ordinary_points(search, board, WHITE)
-        weight = next(weight for r, c, weight in points if (r, c) == point)
-        self.assertAlmostEqual(weight, clamp(max(attack, defense)), places=12)
+        ranked = {divmod(i, 15): -score for score, _, i, _ in _ranked(engine.search, board, WHITE)}
+        self.assertEqual(ranked[6, 4], 212 + 104 / 2)
+        self.assertEqual(ordinary_points(engine.search, board, WHITE),
+                         [(5, 4, 272.), (6, 4, 264.), (3, 6, 256.), (4, 5, 256.)])
 
     def test_ordinary_selection_restores_board_and_search_state(self):
         engine, board = replay(M10)
@@ -146,8 +90,6 @@ class InternalCandidateWidthTest(unittest.TestCase):
         before = snapshot()
         for player in (BLACK, WHITE):
             ordinary_points(search, board, player)
-            _potential_strength(search, board, 6, 4, player,
-                                GEAR_THREAT_POINTS)
         self.assertEqual(snapshot(), before)
 
     def test_root_uses_same_selector_width(self):
@@ -174,45 +116,20 @@ class InternalCandidateWidthTest(unittest.TestCase):
                 self.assertEqual(got, expected)
                 self.assertLessEqual(len(got), 4)
 
-    def test_actual_recursion_uses_current_five_gear_quota(self):
-        stones = [(7, 7, BLACK), (7, 6, WHITE), (6, 6, BLACK),
-                  (6, 7, WHITE), (5, 8, BLACK), (8, 5, WHITE)]
-        engine, board = replay(stones)
-        fallback_calls = []
-        orig_fb = Search._fallback_by_count
-
-        def record_fb(self, b, attack_n, defend_n, player=WHITE,
-                      with_score=False, **kwargs):
-            out = orig_fb(self, b, attack_n, defend_n, player, with_score,
-                          **kwargs)
-            fallback_calls.append(
-                (attack_n, defend_n, len(out),
-                 ORDINARY_GEAR_PROFILE[self._ordinary_gear(player)]))
-            return out
-
-        plies_seen = []
-        orig_cp = DeepSearch._candidate_points
-
-        def record_cp(self, b, player, n=5, plies=0):
-            out = orig_cp(self, b, player, n, plies)
-            plies_seen.append(plies)
-            return out
-
-        points = engine.search._fallback_by_count(board, 3, 2, player=BLACK, with_score=True)
-        with patch.object(Search, '_fallback_by_count', record_fb), \
-                patch.object(DeepSearch, '_candidate_points', record_cp):
+    def test_actual_recursion_uses_current_gear(self):
+        engine, board = replay([(7, 7, BLACK), (7, 6, WHITE), (6, 6, BLACK),
+                                (6, 7, WHITE), (5, 8, BLACK), (8, 5, WHITE)])
+        search = engine.search
+        points = ordinary_points(search, board, BLACK)
+        with patch.object(search, '_ordinary_gear', wraps=search._ordinary_gear) as gear, \
+                patch.object(search, '_fallback_by_count', side_effect=AssertionError), \
+                patch.object(engine.deep_search, '_candidate_points',
+                             wraps=engine.deep_search._candidate_points) as levels:
             rows = engine.deep_search.rank_candidates(
-                board, {(r, c): weight for (r, c, weight) in points}, BLACK)
+                board, {(r, c): w for r, c, w in points}, BLACK)
         self.assertTrue(rows)
-        internal_calls = [call for call in fallback_calls
-                          if call[:2] == (2, 2)]
-        self.assertTrue(internal_calls, '真实递归未出现普通候选初选调用')
-        for attack_n, defend_n, count, expected in fallback_calls:
-            self.assertEqual((attack_n, defend_n), expected)
-            self.assertEqual(attack_n + defend_n, 4)
-            self.assertLessEqual(count, 4)
-        self.assertTrue(any(depth > 0 for depth in plies_seen))
-        self.assertGreaterEqual(max(plies_seen), 2, '应到达多个内部深度')
+        self.assertEqual({call.args[0] for call in gear.call_args_list}, {BLACK, WHITE})
+        self.assertGreaterEqual(max(call.kwargs.get('plies', 0) for call in levels.call_args_list), 2)
 
     def test_tactical_candidates_not_limited_to_four(self):
         deep = DeepSearch(make_search(empty_board()))

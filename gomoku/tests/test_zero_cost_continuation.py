@@ -97,7 +97,7 @@ class ZeroCostContinuationTest(unittest.TestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(search, 'tactical_candidates', side_effect=tactical))
-            # 控制正式普通入口，避免D的真实初选把合成的单分支变成多分支。
+            # 控制正式普通入口，避免真实叫权把合成的单分支变成多分支。
             stack.enter_context(patch.object(search, '_ordinary_candidates', side_effect=fallback))
             stack.enter_context(patch.object(search, '_fallback_by_count', side_effect=fallback))
             stack.enter_context(patch.object(search, 'on_move', side_effect=record))
@@ -159,9 +159,9 @@ class ZeroCostContinuationTest(unittest.TestCase):
                                                      weight=100.0)
                         expected = 1 if mine is None and reply is None else 2
                         self.assertEqual(leaf['delta'], expected)
-                        self.assertEqual(deep._dt(100.0), 3.0)
+                        self.assertEqual(deep._dt(100.0), 3 + 200/(1+(100/150)**2))
                         if expected == 2:
-                            self.assertEqual(leaf['contexts'][-1]['temp'], 1.0-deep._dt(0.0))
+                            self.assertEqual(leaf['contexts'][-1]['temp'], 1.0-deep._dt(100.0))
 
     def test_cache_and_score_modes_use_current_board_when_opponent_just_moved(self):
         for side in (BLACK, WHITE):
@@ -294,9 +294,9 @@ class ZeroCostContinuationTest(unittest.TestCase):
                 self.assertEqual(deep._resume_temperature(node, 3-side, -7.0,
                                                          before_move=phase, depth=0), -7.0)
                 self.assertAlmostEqual(deep._resume_temperature(node, side, -7.0,
-                                                               before_move=phase, depth=0), 2.78)
+                                                               before_move=phase, depth=0), 64.0)
                 self.assertAlmostEqual(deep._resume_temperature(node, side, 999.0,
-                                                               before_move=phase, depth=0), 2.78)
+                                                               before_move=phase, depth=0), 64.0)
         self.assertEqual(deep.cache_stats['frontier_resumes'], 4)
 
     def test_real_reroot_resumes_before_move_frontier_with_debt(self):
@@ -304,7 +304,7 @@ class ZeroCostContinuationTest(unittest.TestCase):
             board = empty_board()
             search = Search(PatternAnalyzer())
             deep = DeepSearch(search)
-            deep.T0 = 1.0  # 建立仍欠温超过64的真实末端，验证拨温不会抹掉欠温。
+            deep.T0 = 1.0  # 建立仍欠温超过64的真实末端，验证抵达新根时免除旧欠温。
 
             def tactical(b, p):
                 if b[A[0]][A[1]] == side and b[O[0]][O[1]] == EMPTY and p == 3-side:
@@ -314,7 +314,7 @@ class ZeroCostContinuationTest(unittest.TestCase):
             with patch.object(search, 'tactical_candidates', side_effect=tactical), \
                  patch.object(search, '_ordinary_candidates', return_value=[(*A, 1.0)]):
                 deep.rank_candidates(board, {A: 1.0}, side, complete_scores=True)
-                debt = 1.0-deep._dt(0.0)
+                debt = 1.0-deep._dt(1.0)
                 for r, c, p in ((*A, side), (*O, 3-side)):
                     board[r][c] = p
                     search.on_move(board, r, c, p)
@@ -323,17 +323,13 @@ class ZeroCostContinuationTest(unittest.TestCase):
                 self.assertEqual(deep._tree_root['frontier']['temperature'], debt)
                 # 换根后按当前深度0拨入64，旧深度不构成硬停止条件。
                 before = snapshot(board, search)
-                with patch.object(search, 'on_move', side_effect=AssertionError('欠温未清不得补普通步')):
+                for resumes in (1, 0):
                     rows = deep.rank_candidates(board, {B: 100.0}, side, complete_scores=True)
                     self.assertEqual([(row['r'], row['c']) for row in rows], [B])
-                    self.assertEqual(deep.cache_stats['frontier_resumes'], 1)
-                    self.assertEqual(deep._tree_root['frontier']['temperature'], debt+64.)
-                    self.assertEqual(deep._tree_root['resume_values'][(side, True)], debt+64.)
-                    self.assertFalse(deep._tree_root['resume_blocked'])
-                    deep.rank_candidates(board, {B: 100.0}, side, complete_scores=True)
-                    self.assertEqual(deep.cache_stats['frontier_resumes'], 0)
-                    self.assertEqual(deep._tree_root['frontier']['temperature'], debt+64.)
-                    self.assertEqual(deep._tree_root['resume_values'][(side, True)], debt+64.)
+                    self.assertEqual(deep.cache_stats['frontier_resumes'], resumes)
+                    self.assertIsNone(deep._tree_root['frontier'])
+                    self.assertTrue(deep._tree_root['children'])
+                    self.assertEqual(deep._tree_root['resume_values'][(side, True)], 64.)
                     self.assertFalse(deep._tree_root['resume_blocked'])
                 self.assertEqual(snapshot(board, search), before)
 

@@ -56,7 +56,7 @@ class ParameterTests(unittest.TestCase):
             with T.parameter_scope(changed, 80):
                 self.assertEqual(DeepSearch.MY_SUB_VALUE[5], 450)
                 self.assertEqual(S.TYPE_SCORE[5], 210)
-                self.assertEqual(DeepSearch._dt(80), 320 * .2 ** 2 + 3)
+                self.assertEqual(DeepSearch._dt(80), 320 / (1 + (80 / 150) ** 2) + 3)
                 raise RuntimeError('abort')
         self.assertEqual(T.defaults(), before)
         self.assertEqual((S.SCORE_MAX, DeepSearch.T0), (score_max, t0))

@@ -18,15 +18,16 @@
 五子棋在竖直镜像下同构，管理器与引擎各自维持一致视角即可，映射方向不影响力；
 若将来要严格对齐外部开局库，这里是一行的事。
 
-时间：Gomocup 时限"不比 30 秒/手、3 分钟/局更严"。本层**不做迭代加深**（不改引擎内部逻辑），
-只记录 INFO 里的时限供上层观察；实测 T0=160 中盘 avg 3.08s / 最慢 17.2s，余量足够。
+默认不设搜索时钟。显式传入 --competition 时，按单手和整局剩余时限调度。
 """
 import sys
+from contextlib import nullcontext
+from time import monotonic
 
 from gomoku import service
 from gomoku.core.utils import BLACK, WHITE, SIZE, empty_board, place
 
-ABOUT = 'name="QifengXiaojing", version="1.13.0", author="tianhuofeidou", country="CHN"'
+ABOUT = 'name="QifengXiaojing", version="1.17.0", author="tianhuofeidou", country="CHN"'
 SUPPORTED_SIZES = (SIZE,)
 
 
@@ -39,7 +40,9 @@ def _write(text):
 class Brain(object):
     """一局对局的协议状态机：维护棋盘与着法序列，选点委托 service.ai_move。"""
 
-    def __init__(self):
+    def __init__(self, *, competition=False):
+        self.competition = competition
+        self.time_left = None
         self.engine = None
         self.board = None
         self.moves = []            # [{'r': 'c', 'player'}]，与 service.ai_move 约定一致
@@ -52,6 +55,7 @@ class Brain(object):
 
     def reset(self):
         """新对局：重建引擎与棋盘（引擎状态必须与棋盘同步重置）。"""
+        self.time_left = None
         self.engine = service.create_engine()
         self.board = empty_board()
         self.moves = []
@@ -73,7 +77,7 @@ class Brain(object):
 
     # ---------- 选点 ----------
 
-    def _pick(self):
+    def _pick(self, started):
         """轮到我方：返回协议坐标字符串，落子并同步引擎状态。"""
         if self.my_color is None:
             self.my_color = self._turn_color()
@@ -81,8 +85,15 @@ class Brain(object):
         if player not in (BLACK, WHITE) or self._turn_color() != player:
             # 局面轮次与我方颜色不符：按规范回 ERROR，绝不抛异常打死进程
             return None
-        mv, _ranked, _net = service.ai_move(self.board, self.moves, player,
-                                           engine=self.engine)
+        turn = nullcontext()
+        if self.competition:
+            limit = self.timeout_turn if self.timeout_turn > 0 else 30000
+            if self.time_left is not None:
+                limit = min(limit, self.time_left)
+            turn = self.engine.deep_search.competition_turn(started, limit / 1000)
+        with turn:
+            mv, _ranked, _net = service.ai_move(self.board, self.moves, player,
+                                               engine=self.engine)
         if mv is None:
             return None
         r, c = mv
@@ -95,6 +106,7 @@ class Brain(object):
 
     def handle(self, line):
         """处理一行命令，返回要发送的回复文本（None = 不回复）。"""
+        started = monotonic()
         line = line.strip()
         if not line:
             return None
@@ -119,7 +131,7 @@ class Brain(object):
 
         if cmd == 'BEGIN':
             self.my_color = BLACK
-            mv = self._pick()
+            mv = self._pick(started)
             return mv if mv else 'ERROR no legal move'
 
         if cmd == 'TURN':
@@ -132,7 +144,7 @@ class Brain(object):
             player = self._turn_color()
             if self.my_color == player or not self._sync_move(y, x, player):
                 return 'ERROR illegal TURN move'
-            mv = self._pick()
+            mv = self._pick(started)
             return mv if mv else 'ERROR no legal move'
 
         if cmd == 'BOARD':
@@ -162,6 +174,8 @@ class Brain(object):
             self.timeout_turn = num
         elif key == 'timeout_match' and num is not None:
             self.timeout_match = num
+        elif key == 'time_left' and num is not None:
+            self.time_left = max(0, num)
         elif key == 'max_memory' and num is not None:
             self.max_memory = num
 
@@ -177,6 +191,7 @@ class Brain(object):
         对方多一子则本方白。按颜色交替重建以保持内核轮次一致；每种颜色内部保留
         输入顺序。有序输入不变，乱序输入不能恢复真实历史，只能重建等价盘面。
         """
+        started = monotonic()
         raw = []
         invalid = False
         while True:
@@ -220,15 +235,15 @@ class Brain(object):
             engine._opening_symmetry = self.engine._opening_symmetry
         engine.reset(moves)
         self.engine, self.board, self.moves, self.my_color = engine, board, moves, my_color
-        mv = self._pick()
+        mv = self._pick(started)
         # 轮到对方时应回 ERROR（管理器据此判负/结束），不能静默不回——那会让对方等到超时
         return mv if mv else 'ERROR unexpected turn'
 
 
-def run(stream_in=None, stream_out=None):
+def run(stream_in=None, stream_out=None, *, competition=False):
     """主循环：读命令 → 回复。返回 0（正常 END 退出）。"""
     stream_in = stream_in or sys.stdin
-    brain = Brain()
+    brain = Brain(competition=competition)
     while True:
         line = stream_in.readline()
         if not line:
@@ -256,6 +271,7 @@ def main(argv=None):
     """
     import argparse
     ap = argparse.ArgumentParser(description='Gomocup 协议入口（stdin/stdout）')
+    ap.add_argument('--competition', action='store_true', help='比赛限时模式，8手切换，预留2秒结算')
     ap.add_argument('--t0', type=float, default=None,
                     help='覆盖开局和中途冷温；默认160/120，续温独立')
     args, _unknown = ap.parse_known_args(argv)
@@ -264,7 +280,7 @@ def main(argv=None):
         DeepSearch.T0 = float(args.t0)
         DeepSearch.OPENING_COLD_T0 = float(args.t0)
         DeepSearch.MIDDLE_COLD_T0 = float(args.t0)
-    return run()
+    return run(competition=args.competition)
 
 
 if __name__ == '__main__':

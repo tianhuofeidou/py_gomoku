@@ -58,6 +58,8 @@ def bounds(base, key):
     if key == 'dt_n':
         return 1.0, 9.0
     value = base[key]
+    if value == 0 and key in LEAF_KEYS:
+        return 0.0, 0.0  # 相对调参保留零基准，不用正数下限抬高单潜力。
     return (value * 4, value * .25) if value < 0 else (max(.001, value * .25), value * 4)
 
 
@@ -210,13 +212,18 @@ class RecordingSearch(DeepSearch):
         self.leaves += 1
         return super()._leaf_score_impl(board, branch, status, player, ctx_branch)
 
-    def _ordinary_leaf_score(self, base_diff, tempo, my_counts, opp_counts):
+    def _ordinary_leaf_score(self, base_diff, tempo, my_counts, opp_counts, support, *,
+                             waiting=(), waiting_sign=0):
         # 正式普通叶子和战术探针中的普通静态局面共用增量计数与先手分。
-        value = super()._ordinary_leaf_score(base_diff, tempo, my_counts, opp_counts)
+        value = super()._ordinary_leaf_score(base_diff, tempo, my_counts, opp_counts, support)
         if not self.record:
             return value
-        # 索引24仍是旧倍率；索引25是固定先手分，不随拟合参数变化。
-        return Expression(value, ('leaf', my_counts + opp_counts + (1.0, tempo)))
+        # 索引24仍是旧倍率；索引25、26分别是固定先手分与协同分差，不随拟合参数变化。
+        feature = my_counts + opp_counts + (1.0, tempo, support)
+        if waiting:
+            # 逐点记录等待方子类与固定接应，重放时按新参数重算折价。
+            feature += (waiting_sign,) + tuple(x for point in waiting for x in point)
+        return Expression(value, ('leaf', feature))
 
 
 def replay_row(row, params, gradient=False):
@@ -228,6 +235,14 @@ def replay_row(row, params, gradient=False):
         diff = sum(theta[i] * feature[i] for i in range(12))
         diff -= coef * sum(theta[i] * feature[i] for i in range(12, 24))
         diff += feature[25] if len(feature) > 25 else 0.0
+        diff += feature[26] if len(feature) > 26 else 0.0
+        if len(feature) > 27:
+            sign = feature[27]
+            offset = 0 if sign == 1 else 12
+            for j in range(28, len(feature), 2):
+                index = offset + feature[j] - 5
+                point = theta[index] + feature[j+1]
+                diff -= sign * DeepSearch._threat_discount_loss(point)
         x = abs(diff)
         r, scale = DeepSearch.LEAF_TAX_R, DeepSearch.LEAF_TAX_S
         exp = math.exp(-x / scale)
@@ -237,6 +252,13 @@ def replay_row(row, params, gradient=False):
             deriv = weight * (r + (1 - r) * exp)
             for i in range(24):
                 grad[i] += deriv * feature[i] * (1 if i < 12 else -coef)
+            if len(feature) > 27:
+                for j in range(28, len(feature), 2):
+                    index = offset + feature[j] - 5
+                    point = theta[index] + feature[j+1]
+                    if point < DeepSearch.HIGH_THREAT_SCORE:
+                        ratio = point / DeepSearch.HIGH_THREAT_SCORE
+                        grad[index] -= deriv * sign * (0.5 - 1.5 * ratio ** 2)
     return score, grad
 
 
@@ -336,6 +358,8 @@ def fit_leaf(cases, initial, base, steps=300, seed=1, margin=.08, deadline=None)
                 grad[k] -= gap * sig * (values[i][1][k] - values[j][1][k]) * base[name] / 500 / len(pairs)
         for k, name in enumerate(LEAF_KEYS):
             # 在相对原始权重的坐标中优化，并惩罚远离基线的无必要漂移。
+            if base[name] == 0:
+                continue
             grad[k] += .002 * (p[name] / base[name] - 1)
             m[k] = .9 * m[k] + .1 * grad[k]
             v[k] = .999 * v[k] + .001 * grad[k] ** 2

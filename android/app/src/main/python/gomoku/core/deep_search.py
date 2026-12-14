@@ -3,9 +3,7 @@
 # 职责：对候选点做多步递归推演，返回分支分最高的落子点
 #
 # 核心机制：
-#   - 温度银行：普通步按双方纯棋型基础分较大值扣温，综合候选分仍用于排序/路线权重
-#       w_type = max(TYPE_SCORE[黑方预测子类], TYPE_SCORE[白方预测子类])/SCORE_MAX*100
-#       DT = DT_M*((100-w_type)/100)^DT_POW + DT_N
+#   - 普通步按完整叫权分扣温，DT = DT_N + DT_M / (1 + (w/DT_SCALE)^DT_POW)
 #       战术前8手免耗温，之后按2/4/8梯度；温尽由战术预算规则停止，
 #       额外8手延伸默认关闭，实际硬胜败优先停止
 #   - 一层 = 本方+对方一个完整回合；候选与分数保留路径权重回溯，
@@ -13,7 +11,7 @@
 #   - 叶子评估：实际成五终局 ±1000；僵持叶子用战术位图判定必杀档，
 #     其余由子类计数算基础分差，加入实际下一手的先手分后走平滑累进税
 #   - cache：按"已落子序列"缓存分支分，序列前缀复用（同序列只推一次）；
-#       真实换根后的旧叶子按当前根距离拨温，每4手减半，旧欠温继续抵扣
+#       真实换根后的旧叶子按当前根距离拨温，每4手减半，旧欠温按距离折算
 #
 # TODO（骨架保留，本次结构整理未实现）：
 #   - 分支定界：UB/LB 剪枝（先深推一枝拿标杆，砍追不上的枝）
@@ -23,11 +21,32 @@
 # ============================================================
 
 import math
+from contextlib import contextmanager
+from time import monotonic
 
 from .utils import SIZE, EMPTY, BLACK, WHITE
 
 ROOT_SHARE = 100.0  # 贡献汇总的根份额；只用于贡献表达，不进入搜索缓存身份
 from . import search as search_module
+
+
+class _ReturnMove(Exception):
+    """通知本手立即回滚，给落子和协议输出留出时间。"""
+
+
+class _CompetitionClock:
+    def __init__(self, started, seconds):
+        self.settle_at = started + max(0., seconds - 2.)
+        self.return_at = started + max(0., seconds - 0.2)
+        self.first_pass = True
+        self.paused = set()
+        self.interrupted = False
+
+    def settling(self):
+        now = monotonic()
+        if now >= self.return_at:
+            raise _ReturnMove
+        return now >= self.settle_at
 
 
 class DeepSearch:
@@ -39,6 +58,7 @@ class DeepSearch:
     # 旗舰默认：冷启动160/120，普通耗温系数200，根最低三层；GUI不再分三档。
     T0 = 160.0            # 直接DeepSearch调用预算；跨回合拨温独立设置，不是全局节点额度。
     DT_M = 200.0           # 普通步耗温系数；战术仍走独立免费额度/梯度规则。
+    DT_SCALE = 150.0       # 完整叫权分达到此值时，附加耗温减半。
     DT_POW = 2.0           # 幂次：控制曲线形状（GA 可调）
     DT_N = 3.0             # 基础耗温
     MIN_SEARCH_PLIES = 3   # 当前根最低三手仅豁免温度停止，不免扣温；实验可设0关闭。
@@ -46,7 +66,7 @@ class DeepSearch:
     TACTICAL_BATCH_SIZE = 3  # 当前发布候选：每节点先展开前3个战术候选，其余保留pending。
     OPENING_COLD_T0 = 160.0
     MIDDLE_COLD_T0 = 120.0
-    CAND_N_ORDINARY = 4   # 根层与内部共用五档攻防配额，普通池最多4点。
+    CAND_N_ORDINARY = 4   # 根层与内部共用五档叫权，普通池最多4点。
     # 当前发布候选：前8手战术免费，之后按2/4/8梯度；普通步仍按原公式扣温。
     # 显式None只用于回退到旧的“战术全程免费”实验口径。
     TACTICAL_FREE_PLIES = 8
@@ -62,7 +82,7 @@ class DeepSearch:
     # 叶子评估基础分：仅 5~16 号点型参与全盘加和。
     #   0-4 必杀点由必杀优先级单独判定，这里保留 0 占位；
     #   5-8 a1 冲四系，9-12 a2 活三系，13-16 b 潜力系，17 none=0。
-    # 正式普通叶子双方共用同一份不可变基础分；离线实验可分别覆写两个引用。
+    # 先手分沿用独立的固定取值表，避免调整全盘基础分时连带改变先手加成。
     SUB_VALUE = (
         0.0, 0.0, 0.0, 0.0, 0.0,
         325.0, 275.0, 230.0, 185.0,
@@ -70,8 +90,12 @@ class DeepSearch:
         90.0, 67.5, 45.0, 22.5,
         0.0,
     )
-    MY_SUB_VALUE = SUB_VALUE
-    OPP_SUB_VALUE = SUB_VALUE
+    # 每对潜力方向计20，单威胁计20，每个附加潜力方向再计80。
+    # 依次为冲四、活三、纯潜力，每组按四至一个有效方向排列。
+    # 接应空点固定读这份基础表，不递归加成，也不随离线拟合改变。
+    HIGH_THREAT_SCORE = 160.0
+    SUPPORT_VALUES = search_module.ORDINARY_VALUES
+    MY_SUB_VALUE = OPP_SUB_VALUE = SUPPORT_VALUES
     # 必杀优先级分值（当前决策方视角）：
     KILL_VALUE_WIN = 920.0           # 成五（0）
     KILL_VALUE_STRONG = 850.0        # 我方强必杀（1/2/3）
@@ -85,7 +109,7 @@ class DeepSearch:
     # 无必杀时 D 为全盘基础分差加带符号的先手分：
     #   sign(D) * (r*|D| + (1-r)*S*(1 - exp(-|D|/S)))
     PRUNE_W = 0.02                 # 剪枝阈值：分支绝对路径权重低于此值不往下推（至少保留最强一支）
-    # 跨回合拨温：64 * 2^(-当前根深度/4)，与旧欠温相加，负数仍保留。
+    # 跨回合拨温：64 * 2^(-当前根深度/4)，旧欠温在12手内按距离线性折算。
     # 权重只作原有准入限制，不额外加温；硬结论和实际成五不进入续推。
     CONTINUE_W_MIN = 0.10
     CONTINUE_BASE = 64.0
@@ -94,6 +118,7 @@ class DeepSearch:
     THREAT_BONUS_BLACK = 50.0    # （遗留常量，不再用于叶子分）
 
     def __init__(self, search):
+        self._competition = None
         self.search = search        # Search 实例：候选点来源
         self._root_pass = None  # 单次搜索上下文；硬态定分后不再开补分遍。
         self._leaf_turn = None  # 仅预算叶子评分期间设置；旧诊断不猜测行棋方。
@@ -230,10 +255,10 @@ class DeepSearch:
         weights = tuple((name, repr(value)) for name, value in vars(search_module).items()
                         if name.isupper())
         methods = (self._candidate_points, self._leaf_score_impl, self._check_win,
-                   self._pattern_temperature_weight,
+                   self._dt,
                    self.search.tactical_candidates, self.search._defense_candidates,
                    self.search._ordinary_candidates, self.search._gear_threats)
-        return constants, weights, methods
+        return constants, weights, methods, self._competition is not None
 
     def _initial_temperature(self):
         """根建树预算与跨回合拨温分开；直接DeepSearch调用仍使用T0。"""
@@ -372,7 +397,7 @@ class DeepSearch:
         """按当前根深度拨温并抵扣旧欠温，返回(有符号温度, 硬门槛阻断)。
 
         state=0、+2、-2同公式，评分不再额外加温；+1/-1或终局直接复用。
-        不按旧根深度停在第8层，不截到40，也不把尚未还清的欠温抹成0。
+        新根不继承欠温，每远一手多抵扣旧欠温的1/12，达到12手后全额抵扣，保留负余额。
         """
         state = int(frontier.get('state', self.STATE_NONE))
         if (state in (self.STATE_WIN, self.STATE_LOSE) or frontier.get('terminal')
@@ -384,7 +409,7 @@ class DeepSearch:
         depth = max(0.0, float(depth))
         grant = float(self.CONTINUE_BASE) * 2.0 ** (-depth / self.CONTINUE_HALF_DEPTH)
         debt = min(0.0, float(frontier.get('temperature', 0.0)))
-        return debt + grant, False
+        return debt * min(depth / 12.0, 1.0) + grant, False
 
     def _remember_frontier(self, node, player, temperature, path_weight, *,
                            before_move=False, depth=0, score=None, state=0,
@@ -495,7 +520,7 @@ class DeepSearch:
         reason, tactical = self._tactical_result(board, player)
         edges = tuple((r, c, player, w,
                        temperature - self._path_temperature_cost(
-                           (w if (r, c) in tactical else self._pattern_temperature_weight(player, r, c)),
+                           w,
                            (r, c) in tactical, node['tactical_count'], temperature),
                        path_weight) for path_weight, r, c, w in items)
         previous = node['edges']
@@ -774,6 +799,62 @@ class DeepSearch:
             'reason': None,
         }
 
+    @contextmanager
+    def competition_turn(self, started, seconds):
+        """仅协议比赛本手生效。时钟不进入树，跨手保留已完成的子树。"""
+        clock = _CompetitionClock(started, seconds)
+        self._competition = clock
+        self.search.vcf_deadline = clock.settle_at
+        try:
+            yield clock
+        finally:
+            self.search.vcf_deadline = None
+            self._competition = None
+            if clock.interrupted:
+                self.clear_search_cache()
+
+    def _competition_rows(self, board, player):
+        """已有边保存落子权重及剩余温度，第二轮只恢复未完成路径。"""
+        clock = self._competition
+        root = self._tree_root
+        self.reset_leaf_eval_stats()
+        try:
+            self._walk_cached_edges(board, root, player, [], [])
+            if id(root) in clock.paused:
+                clock.first_pass = False
+                clock.paused.clear()
+                self._walk_cached_edges(board, root, player, [], [])
+            # 战术首批全败才放开下一批。此时已过首轮，不能再次挂起。
+            clock.first_pass = False
+            while root['pending_edges'] and root['batch_moves'] and all(
+                    root['children'].get(key) and root['children'][key]['move_result']
+                    and root['children'][key]['move_result']['state'] == self.STATE_LOSE
+                    for key in root['batch_moves']):
+                self._open_pending_root_batch(root)
+                self._walk_cached_edges(board, root, player, [], [])
+        except _ReturnMove:
+            # 已经通过 finally 成对回滚所有模拟落子。旧值不可冒充本次已完成结果。
+            clock.interrupted = True
+
+        rows, unknown = [], []
+        for r, c, side, *_ in root['edges']:
+            child = root['children'].get((r, c, side))
+            value = child and child['move_result']
+            if not value or (clock.interrupted and child['continued_epoch'] != self._tree_epoch
+                             and not self._state_forced(value['state'])):
+                unknown.append((r, c))
+                continue
+            row = self._candidate_result(r, c, value['score'], value['state'])
+            row['score_complete'] = value['complete']
+            rows.append(row)
+        if clock.interrupted and unknown and all(x['state'] == self.STATE_LOSE for x in rows):
+            # 没有可用分数时按原候选顺序兜底，未搜索的点不能标成硬胜或硬败。
+            fallback = self._candidate_result(*unknown[0], 0.)
+            fallback['score_complete'] = False
+            rows.append(fallback)
+        rows.sort(key=lambda x: self._pick_key_state(x['state'], x['score']), reverse=True)
+        return rows
+
     def cached_turn(self, board, player, *, required_roots=None):
         """续推兼容旧树；显式谱着需要匹配当前根边和权重。"""
         node = self._tree_root
@@ -781,6 +862,7 @@ class DeepSearch:
                 or '_leaf_score_impl' in self.__dict__ or node is None
                 or node['board'] != self._position_key(board)
                 or node['main_player'] != player
+                or (self._competition is not None and not node['edges'])
                 or (required_roots is not None and
                     tuple(edge[:4] for edge in node['edges'] or ()) != required_roots)
                 or node.get('gear_context') not in (None, self.search._gear_context())
@@ -793,6 +875,11 @@ class DeepSearch:
                 self._debug_emit('root', node, epoch=self._tree_epoch)
                 self._debug_emit('cache_hit', node, reason='cached_turn')
             self.reset_leaf_eval_stats()
+            if self._competition is not None:
+                rows = self._competition_rows(board, player)
+                points = {(r, c): w for r, c, _, w, *_ in node['edges']}
+                self._refresh_root_contribution_report(rows)
+                return points, node.get('selection_reason'), rows
             self._continue_cached_move(board, node, player, [], [], self.T0, 1.0)
             edges = node['edges'] or ()
             while node['pending_edges']:
@@ -861,6 +948,12 @@ class DeepSearch:
                     self._debug_emit('cache_hit', node, reason='hard_state_or_already_continued',
                                      score=value['score'], state=value['state'])
                 return value
+        clock = self._competition
+        # 已有子树或跨手旧叶在首次挂起时原样保留，第二轮才领取旧叶的续温。
+        if (clock and clock.first_pass and len(branch) >= 8
+                and (node['edges'] or node['frontier']) and not clock.settling()):
+            clock.paused.add(id(node))
+            return None
         if node['edges']:
             self._walk_cached_edges(board, node, main_player, branch, contexts)
             return node['move_result']
@@ -884,23 +977,29 @@ class DeepSearch:
             self._store_cached_move(node, score, self.STATE_WIN,
                                     int(mover == main_player), int(mover != main_player),
                                     1, main_player)
-        elif mover != main_player:
+        elif mover != main_player and clock is None:
             self._recursive(board, main_player, 3-main_player, main_player,
                             temperature, branch, contexts, {}, path_w=path_weight)
         else:
             self._expand_cached_leaf(board, node, main_player, temperature,
                                      path_weight, branch, contexts)
+        if clock and id(node) in clock.paused:
+            return None
         if node['move_result'] is None:
             raise RuntimeError('叶子续推未保存完整落子结果')
         return node['move_result']
 
     def _walk_cached_edges(self, board, node, main_player, branch, contexts):
         self._activate_tactical_batch(node)
+        clock = self._competition
+        deferred = False
         edges = node['edges']
         pending = set(edge[:3] for edge in node['pending_edges'])
         for r, c, player, weight, temperature, path_weight in edges:
             if (r, c, player) in pending:
                 continue
+            if clock:
+                clock.settling()
             child = node['children'].get((r, c, player))
             value = child['move_result'] if child is not None else None
             if value is not None and value['complete'] and (
@@ -951,19 +1050,33 @@ class DeepSearch:
                 contexts.pop()
                 branch.pop()
                 board[r][c] = EMPTY
+            if clock and id(child) in clock.paused:
+                deferred = True
+                continue
             if child['move_result']['state'] == self.STATE_WIN:
                 self._mark_state_cut(node, 'cached_winning_reply')
                 break
+        else:
+            # 未完成的兄弟分支不能参与均值；有硬胜应手时仍可立即判定。
+            if deferred:
+                clock.paused.add(id(node))
+                return
         if self._aggregate_cached_move(node, main_player) is None:
             raise RuntimeError('旧子树回传时没有任何可用分支结果')
 
     def _expand_cached_leaf(self, board, node, main_player, temperature,
                             path_weight, branch, contexts):
-        """本方刚落子的叶子从对方应手处展开，不重走此前路径或重扣旧步温度。"""
-        opp = 3-main_player
-        if self._temperature_exhausted(board, opp, temperature, node['tactical_count'],
+        """从实际下一方展开。比赛两侧共用此入口，重走前缀不重复扣温。"""
+        clock = self._competition
+        opp = 3 - (node['mover'] if clock else main_player)
+        exhausted = self._temperature_exhausted(board, opp, temperature, node['tactical_count'],
                                        extension_count=self._extension_state(contexts, node)[0],
-                                       depth=len(branch)):
+                                       depth=len(branch))
+        if not exhausted and clock and not clock.settling() and clock.first_pass and len(branch) >= 8:
+            # 新叶尚未耗尽温度，保留父边上的原温度和权重。
+            clock.paused.add(id(node))
+            return
+        if exhausted or (clock and clock.settling()):
             if node['move_result'] is not None and node['move_result']['complete']:
                 node['continued_epoch'] = self._tree_epoch
                 return
@@ -975,7 +1088,7 @@ class DeepSearch:
                                      temperature, path_weight) is not None:
                 return
             score = self._cutoff_leaf(board, node, branch, contexts, main_player, opp,
-                                      temperature, path_weight)
+                                      temperature, path_weight, before_move=opp == main_player)
             self._store_cached_move(node, score, 0, 0, 0, 1, main_player)
             return
         weights = [w for _r, _c, w in cands]
@@ -1025,11 +1138,9 @@ class DeepSearch:
 
     @staticmethod
     def _dt(w):
-        """普通步耗温：DT = DT_M*((100-w)/100)^DT_POW + DT_N（纯棋型权重0~100）。
-        不接受邻近/攻防一体的综合分；棋型权重高→耗温少，权重低→浅推。
-        幂函数让 100 与 80 差异小、80 与 60 差异明显，形状由 DT_POW 控制。"""
-        x = max(100.0 - float(w), 0.0) / 100.0
-        return DeepSearch.DT_M * (x ** DeepSearch.DT_POW) + DeepSearch.DT_N
+        """完整叫权分越高，耗温越接近底值；超过100也保持单调递减。"""
+        x = max(0.0, float(w)) / DeepSearch.DT_SCALE
+        return DeepSearch.DT_N + DeepSearch.DT_M / (1.0 + x ** DeepSearch.DT_POW)
 
     def _has_kill_points(self, board):
         """全盘原始必杀档存在性，仅供局面诊断，不作为免温续推入口。
@@ -1049,7 +1160,7 @@ class DeepSearch:
         return points
 
     def _temperature_cost(self, weight, is_tactical):
-        """基础耗温；普通weight须为纯棋型分，战术实际收费由路径梯度覆盖。"""
+        """基础耗温；普通步传完整叫权分，战术实际收费由路径梯度覆盖。"""
         return 0.0 if is_tactical else self._dt(weight)
 
     def _extension_limit_reached(self, count):
@@ -1129,16 +1240,6 @@ class DeepSearch:
         stage = min((count - free) // self.TACTICAL_STAGE_PLIES,
                     len(self.TACTICAL_COSTS) - 1)
         return self.TACTICAL_COSTS[stage]
-
-    def _pattern_temperature_weight(self, player, r, c):
-        """落子前读取双方预测棋型基础分的较大值，仅用于普通扣温。
-
-        防守候选可能由对方威胁驱动，仍按双方基础分较大值计费；无分时为0。
-        综合候选分、邻近加分和攻防一体奖励不进入耗温，原排序/剪枝仍保留。
-        """
-        raw = max(float(search_module.TYPE_SCORE.get(self._sub_at(side, r, c), 0.0))
-                  for side in (BLACK, WHITE))
-        return max(0.0, min(100.0, raw / search_module.SCORE_MAX * 100.0))
 
     def _minimum_depth_pending(self, depth):
         """深度按本次搜索根后的真实落子数计算，不从每个旧叶子重新计三手。"""
@@ -1471,7 +1572,7 @@ class DeepSearch:
         mine, other = self._leaf_features(board, my_state, opp_state, player)
         return mine[:2] + other[:2]
 
-    def _leaf_features(self, board, my_state, opp_state, player):
+    def _leaf_features(self, board, my_state, opp_state, player, downgraded=None):
         """每方返回（必杀档、基础和、有效普通子类计数），与行棋方无关。
 
         必杀档：0=无、1=弱必杀(4)、2=强必杀(1/2/3)、3=成五(0)。
@@ -1483,10 +1584,10 @@ class DeepSearch:
         if bits[mine + 'five']:
             return (3, 0.0, ()), (0, 0.0, ())
 
-        return (self._leaf_side(board, my_state, player, mine, self.MY_SUB_VALUE),
-                self._leaf_side(board, opp_state, 3 - player, other, self.OPP_SUB_VALUE))
+        return (self._leaf_side(board, my_state, player, mine, self.MY_SUB_VALUE, downgraded),
+                self._leaf_side(board, opp_state, 3 - player, other, self.OPP_SUB_VALUE, downgraded))
 
-    def _leaf_side(self, board, state, player, prefix, values):
+    def _leaf_side(self, board, state, player, prefix, values, downgraded):
         bits = self.search._tactical_bits
         counts = self.search._subclass_counts[player]
         ordinary = counts[5:17]
@@ -1507,10 +1608,43 @@ class DeepSearch:
                     tier = max(tier, 2)
                 else:
                     # 原始 3 号不在基础和里，降级权重只加一次。
+                    if downgraded is not None:
+                        downgraded[player][r, c] = grade
                     total += values[grade]
                     if 5 <= grade <= 16:
                         ordinary[grade - 5] += 1
         return tier, total, tuple(ordinary)
+
+    def _leaf_support(self, board, state, player, downgraded):
+        """只读方向来源位图；同源威胁不互相提供接应。"""
+        threats = {}
+        for r, c in self.search._ordinary_points(board, player):
+            grade = downgraded.get((r, c), state[r][c])
+            if 5 <= grade <= 12:
+                threats[r, c] = self.search.threat_source(player, r * SIZE + c, grade)
+
+        scores = {}
+        for (r, c), source in threats.items():
+            bonus = 0.0
+            for i in range(max(0, r - 2), min(SIZE, r + 3)):
+                for j in range(max(0, c - 2), min(SIZE, c + 3)):
+                    dr, dc = i - r, j - c
+                    distance = max(abs(dr), abs(dc))
+                    if not distance or board[i][j] != EMPTY:
+                        continue
+                    if source and threats.get((i, j)) == source:
+                        continue
+                    grade = downgraded.get((i, j), state[i][j])
+                    bonus += self.SUPPORT_VALUES[grade] * (0.4 if distance == 1 else 0.2)
+            scores[r, c] = (downgraded.get((r, c), state[r][c]), bonus)
+        return scores
+
+    @classmethod
+    def _threat_discount_loss(cls, score):
+        """等待方单点扣减量。达到高威胁阈值后不再折价。"""
+        if score >= cls.HIGH_THREAT_SCORE:
+            return 0.0
+        return 0.5 * score * (1.0 - (score / cls.HIGH_THREAT_SCORE) ** 2)
 
     def _stale_result_score(self, board, player, *, turn=None):
         """僵持叶子评估：读当前棋盘两张状态表，按目标设计判定。
@@ -1519,8 +1653,8 @@ class DeepSearch:
           我方成五(0) → +920；对方成五(0) → -920；
           我方强必杀(1/2/3) → +850；对方强必杀(1/2/3) → -700；
           我方弱必杀(4) → +650；对方弱必杀(4) → -500；
-           双方都无有效 0~4 → 全盘 5~16 基础分求和：
-              D = 我方和 − 对方和 + 带符号的先手分
+          双方均有普通威胁且行棋方已知时，共同点只计行棋方，等待方独立威胁逐点折价。
+          其他普通局面保留全盘基础分差、接应分差和带符号的先手分。
              叶子分 = sign(D) × [r|D| + (1−r)S(1−e^(−|D|/S))]
         先手分只取实际下一手一方的最强普通点，未知行棋方时不加。
         不读历史 ctx 快照，也不使用深度、候选名次权重或历史倍率。
@@ -1530,11 +1664,18 @@ class DeepSearch:
         node = self._position_node(board)
         if node is not None and player in node['features']:
             self.cache_stats['feature_hits'] += 1
-            mine, other = node['features'][player]
+            mine, other, own, opposing = node['features'][player]
         else:
-            mine, other = self._leaf_features(board, my_state, opp_state, player)
+            downgraded = {BLACK: {}, WHITE: {}}
+            mine, other = self._leaf_features(board, my_state, opp_state, player, downgraded)
+            own = opposing = {}
+            if not mine[0] and not other[0]:
+                if any(mine[2][:8]):
+                    own = self._leaf_support(board, my_state, player, downgraded[player])
+                if any(other[2][:8]):
+                    opposing = self._leaf_support(board, opp_state, 3-player, downgraded[3-player])
             if node is not None:
-                node['features'][player] = mine, other
+                node['features'][player] = mine, other, own, opposing
         my_tier, my_total, my_counts = mine
         opp_tier, opp_total, opp_counts = other
         if my_tier == 3:
@@ -1549,6 +1690,36 @@ class DeepSearch:
             return self.KILL_VALUE_WEAK
         if opp_tier == 1:
             return self.KILL_VALUE_WEAK_OPP
+        # 缓存只保存未折价的逐点信息，同盘面由谁走在这里决定。
+        contested_turn = bool(own and opposing) and turn in (BLACK, WHITE)
+        if contested_turn:
+            # 按原盘先算接应，再分配共同点。只过滤等待方，不能改动跨行棋方复用的缓存。
+            # 即使等待方没有独立威胁，仍按双方原先都有威胁处理。
+            active, passive = (own, opposing) if turn == player else (opposing, own)
+            waiting = tuple(value for point, value in passive.items() if point not in active)
+            # 离线重放也只记录实际计分的威胁，独立潜力仍只提供接应。
+            my_counts = my_counts[:8] + (0,) * 4
+            opp_counts = opp_counts[:8] + (0,) * 4
+            if len(waiting) != len(passive):
+                counts = [0] * 12
+                for grade, _ in waiting:
+                    counts[grade - 5] += 1
+                if turn == player:
+                    opp_counts = tuple(counts)
+                else:
+                    my_counts = tuple(counts)
+            own, opposing = (active.values(), waiting) if turn == player else (waiting, active.values())
+        else:
+            own, opposing = own.values(), opposing.values()
+        support = sum(b for _, b in own) - sum(b for _, b in opposing)
+        if contested_turn:
+            base = (sum(self.MY_SUB_VALUE[g] for g, _ in own)
+                    - sum(self.OPP_SUB_VALUE[g] for g, _ in opposing))
+            sign = -1 if turn == player else 1
+            values = self.OPP_SUB_VALUE if turn == player else self.MY_SUB_VALUE
+            loss = sum(self._threat_discount_loss(values[g] + b) for g, b in waiting)
+            return self._ordinary_leaf_score(base - sign * loss, 0.0, my_counts, opp_counts,
+                                             support, waiting=waiting, waiting_sign=sign)
         tempo = 0.0
         if turn in (BLACK, WHITE):
             counts = my_counts if turn == player else opp_counts
@@ -1557,11 +1728,12 @@ class DeepSearch:
             tempo = 100.0 * (top / 325.0) ** 2
             if turn != player:
                 tempo = -tempo
-        return self._ordinary_leaf_score(my_total - opp_total, tempo, my_counts, opp_counts)
+        return self._ordinary_leaf_score(my_total - opp_total, tempo, my_counts, opp_counts, support)
 
-    def _ordinary_leaf_score(self, base_diff, tempo, my_counts, opp_counts):
+    def _ordinary_leaf_score(self, base_diff, tempo, my_counts, opp_counts, support, *,
+                             waiting=(), waiting_sign=0):
         """先合并分差和先手分，再压缩；有效计数同时供离线记录器使用。"""
-        diff = base_diff + tempo
+        diff = base_diff + support + tempo
         x = abs(diff)
         value = self.LEAF_TAX_R * x + (1.0 - self.LEAF_TAX_R) * self.LEAF_TAX_S * (
             1.0 - math.exp(-x / self.LEAF_TAX_S))
@@ -1649,8 +1821,8 @@ class DeepSearch:
         """生成当前落子方的带权候选，普通候选不再区分根层和内部层。
 
         战术档先生成全部候选，实际边由_cache_edges按3点分批保留pending；
-        普通候选按五档分配攻防、最多4点。战术优先级与顺序沿原规则。
-        所有候选权重保留真实综合分用于排序与路径质量；普通扣温另读纯棋型分。
+        普通候选按五档叫权、最多4点。战术优先级与顺序沿原规则。
+        所有候选权重保留真实综合分用于排序与路径质量；普通扣温也用该分。
         """
         n = min(n, self.CAND_N_FULL)
         reason, tactical = self._tactical_result(board, player)
@@ -1667,19 +1839,17 @@ class DeepSearch:
                 list(node['candidates'][candidate_key][:n]), None, cached=True)
         # 候选纯局面缓存须区分历史档位；已有路径edges仍原样复用。
         fb = self.search._ordinary_candidates(board, player=player, with_score=True)
-        # clamp保持原温度语义：避免超过100后平方耗温反而增大。
-        w_lst = self._ordered_candidates(board, player,
-            [(r, c, min(max(float(w), 1.0), 100.0)) for (r, c, w) in fb])
+        w_lst = self._ordered_candidates(board, player, fb)
         if node is not None:
             node['candidates'][candidate_key] = tuple(w_lst)
         return self._debug_candidates(board, player, w_lst[:n], None)
 
-    def _make_ctx(self, board, player, main_player, w, cand_ws, cand_pts=None, temp=None, depth=None):
+    def _make_ctx(self, board, player, main_player, w, cand_ws, cand_pts=None, temp=None, depth=None, *, tactical=False):
         """构造一步诊断上下文，供轨迹记录及离线工具读取。
         cand_pts：与 cand_ws 对位的候选点 [(r,c,w)]（用于按状态表取 18 子类）。
         temp/depth：该步的剩余温度与已推层数。"""
         cand_ws = [float(x) for x in (cand_ws or [])]
-        kill = any(cw >= 100 for cw in cand_ws)
+        kill = tactical  # 普通点也可能超过100，按实际战术候选身份记录。
         gear = 0 if kill else self.search._ordinary_gear(player)
         return {
             'camp': 1 if player == main_player else 0,
@@ -1826,11 +1996,10 @@ class DeepSearch:
                 continue
             is_tactical = (r, c) in tactical_points
             ctx = self._make_ctx(board, player, main_player, w, cand_ws,
-                                 cand_pts=cands, temp=temp, depth=len(branch))
+                                 cand_pts=cands, tactical=is_tactical, temp=temp, depth=len(branch))
             ctx['tactical_count'] = self._advance_tactical_count(tactical_count, is_tactical)
             self._prepare_extension_step(ctx, board, player, temp, is_tactical,
                                          self._extension_state(ctx_branch, entry_node))
-            cost_weight = w if is_tactical else self._pattern_temperature_weight(player, r, c)
             board[r][c] = player
             branch.append((r, c, player, w))
             ctx_branch.append(ctx)
@@ -1842,9 +2011,8 @@ class DeepSearch:
                 self._save_extension_state(tree_node, ctx)
                 if tree_node is not None:
                     tree_node['tactical_count'] = ctx['tactical_count']
-                temp_after = temp - self._path_temperature_cost(cost_weight, is_tactical, tactical_count, temp)
-                self._debug_step(tree_node, temp, temp_after, w, is_tactical, ctx['tactical_count'],
-                                 cost_weight=cost_weight)
+                temp_after = temp - self._path_temperature_cost(w, is_tactical, tactical_count, temp)
+                self._debug_step(tree_node, temp, temp_after, w, is_tactical, ctx['tactical_count'])
                 temp_after = self._resume_temperature(tree_node, player, temp_after, depth=len(branch))
                 if trace:
                     print('  ' * indent + '+- %s落%s%d w=%g t=%g' % (
@@ -1909,11 +2077,10 @@ class DeepSearch:
                             if board[or_][oc] != EMPTY:
                                 continue
                             opp_is_tactical = (or_, oc) in opp_tactical_points
-                            cost_weight = ow if opp_is_tactical else self._pattern_temperature_weight(opp, or_, oc)
                             temp2 = temp_after - self._path_temperature_cost(
-                                cost_weight, opp_is_tactical, ctx['tactical_count'], temp_after)
+                                ow, opp_is_tactical, ctx['tactical_count'], temp_after)
                             ctx_b = self._make_ctx(board, opp, main_player, ow, opp_cand_ws,
-                                                   cand_pts=opp_pts, temp=temp2, depth=len(branch))
+                                                   cand_pts=opp_pts, tactical=opp_is_tactical, temp=temp2, depth=len(branch))
                             ctx_b['tactical_count'] = self._advance_tactical_count(
                                 ctx['tactical_count'], opp_is_tactical)
                             self._prepare_extension_step(ctx_b, board, opp, temp_after, opp_is_tactical,
@@ -1930,7 +2097,7 @@ class DeepSearch:
                                 if reply_node is not None:
                                     reply_node['tactical_count'] = ctx_b['tactical_count']
                                 self._debug_step(reply_node, temp_after, temp2, ow,
-                                                 opp_is_tactical, ctx_b['tactical_count'], cost_weight=cost_weight)
+                                                 opp_is_tactical, ctx_b['tactical_count'])
                                 opp_won = self._check_win(board, or_, oc, opp)
                                 ctx_b['fatal'] = 1 if (opp_won or self._has_forcing_threat(opp)) else 0
                                 if opp_won:
@@ -2104,10 +2271,13 @@ class DeepSearch:
                 selected = self._cache_edges(board, node, player, items, temperature, player)
                 points = ({(r, c): w for _q, r, c, w in selected}
                           if isinstance(points, dict) else [(r, c) for _q, r, c, _w in selected])
-            result = self._rank_candidates_impl(board, points, player, trace,
-                complete_scores=complete_scores, temperature=temperature)
-            if node is not None:
-                self._aggregate_cached_move(node, player)
+            if self._competition is not None and node is not None and node['edges']:
+                result = self._competition_rows(board, player)
+            else:
+                result = self._rank_candidates_impl(board, points, player, trace,
+                    complete_scores=complete_scores, temperature=temperature)
+                if node is not None:
+                    self._aggregate_cached_move(node, player)
             self._refresh_root_contribution_report(result)
             return result
         except BaseException:
@@ -2184,7 +2354,7 @@ class DeepSearch:
                     (self._extension_limit_reached(self._extension_state([], entry_node)[0])
                      or entry_temp <= 0 and (self._resume_blocked(entry_node, player, before_move=True)
                                      or (self._path_temperature_cost(
-                                         (w if is_tactical else self._pattern_temperature_weight(player, r, c)),
+                                         w,
                                          is_tactical, tactical_count, entry_temp) > 0
                                          and not self._minimum_depth_pending(0))))):
                 # 外部传入的根候选也不能靠权重100冒充零耗温战术步。
@@ -2199,11 +2369,10 @@ class DeepSearch:
             cand_ws = [x[2] for x in root_cands]
             is_tactical = (r, c) in tactical_points
             ctx = self._make_ctx(board, player, main_player, w, cand_ws,
-                                 cand_pts=root_cands, temp=entry_temp, depth=0)
+                                 cand_pts=root_cands, tactical=is_tactical, temp=entry_temp, depth=0)
             ctx['tactical_count'] = self._advance_tactical_count(tactical_count, is_tactical)
             self._prepare_extension_step(ctx, board, player, entry_temp, is_tactical,
                                          self._extension_state([], entry_node))
-            cost_weight = w if is_tactical else self._pattern_temperature_weight(player, r, c)
             board[r][c] = player
             branch = [(r, c, player, w)]
             ctx_branch = [ctx]
@@ -2215,9 +2384,8 @@ class DeepSearch:
                 self._save_extension_state(tree_node, ctx)
                 if tree_node is not None:
                     tree_node['tactical_count'] = ctx['tactical_count']
-                temp_after = entry_temp - self._path_temperature_cost(cost_weight, is_tactical, tactical_count, entry_temp)
-                self._debug_step(tree_node, entry_temp, temp_after, w, is_tactical, ctx['tactical_count'],
-                                 cost_weight=cost_weight)
+                temp_after = entry_temp - self._path_temperature_cost(w, is_tactical, tactical_count, entry_temp)
+                self._debug_step(tree_node, entry_temp, temp_after, w, is_tactical, ctx['tactical_count'])
                 temp_after = self._resume_temperature(tree_node, player, temp_after, depth=len(branch))
                 if trace:
                     print('== cand: %s%d w=%g' % ('ABCDEFGHIJKLMNO'[c], r + 1, w))
@@ -2282,11 +2450,10 @@ class DeepSearch:
                             if board[or_][oc] != EMPTY:
                                 continue
                             opp_is_tactical = (or_, oc) in opp_tactical_points
-                            cost_weight = ow if opp_is_tactical else self._pattern_temperature_weight(opp, or_, oc)
                             temp2 = temp_after - self._path_temperature_cost(
-                                cost_weight, opp_is_tactical, ctx['tactical_count'], temp_after)
+                                ow, opp_is_tactical, ctx['tactical_count'], temp_after)
                             ctx_b = self._make_ctx(board, opp, main_player, ow, opp_cand_ws,
-                                                   cand_pts=opp_pts, temp=temp2, depth=len(branch))
+                                                   cand_pts=opp_pts, tactical=opp_is_tactical, temp=temp2, depth=len(branch))
                             ctx_b['tactical_count'] = self._advance_tactical_count(
                                 ctx['tactical_count'], opp_is_tactical)
                             self._prepare_extension_step(ctx_b, board, opp, temp_after, opp_is_tactical,
@@ -2303,7 +2470,7 @@ class DeepSearch:
                                 if reply_node is not None:
                                     reply_node['tactical_count'] = ctx_b['tactical_count']
                                 self._debug_step(reply_node, temp_after, temp2, ow,
-                                                 opp_is_tactical, ctx_b['tactical_count'], cost_weight=cost_weight)
+                                                 opp_is_tactical, ctx_b['tactical_count'])
                                 opp_won = self._check_win(board, or_, oc, opp)
                                 ctx_b['fatal'] = 1 if (opp_won or self._has_forcing_threat(opp)) else 0
                                 if opp_won:

@@ -1,159 +1,105 @@
-"""普通候选D：原生初选、单轴潜力扫描和最多四点的合榜精筛。
-
-潜力是假设同方再落一子的结构特征，不代表对手没有应手或真实杀棋。
-只在局部棋盘副本落子；Search状态表、普通位图、方向缓存和档位均只读。
-"""
-from .utils import SIZE, EMPTY, BLACK, DIRECTIONS
+"""普通候选叫权。使用当前状态表，不模拟下一手，也不重复扫描棋型。"""
+from .utils import BLACK, SIZE
+from . import search as policy
 
 
-def _axis(r, c, rr, cc):
-    dr, dc = rr - r, cc - c
-    if dr == 0:
-        return 0
-    if dc == 0:
-        return 1
-    if dr == dc:
-        return 2
-    if dr == -dc:
-        return 3
-    raise ValueError('潜力续点必须与候选位于同一轴线')
+def _rings(r, c):
+    near, far = [], []
+    for i in range(max(0, r - 2), min(SIZE, r + 3)):
+        for j in range(max(0, c - 2), min(SIZE, c + 3)):
+            distance = max(abs(i-r), abs(j-c))
+            if distance:
+                (near if distance == 1 else far).append(i * SIZE + j)
+    return tuple(near), tuple(far)
 
 
-def _potential_strength(search, board, r, c, player, threat_points, local=None):
-    """沿受影响轴重扫续点，其余三轴读取现有缓存，只计新生威胁。"""
-    if local is None:
-        local = [row[:] for row in board]
-    if local[r][c] != EMPTY:
-        raise ValueError('普通候选必须为空点')
-    local[r][c] = player
-    table = search.sb if player == BLACK else search.sw
-    cache = search._direction_levels[player]
-    strength = 0
-    try:
-        for rr, cc in sorted(search.scope._segment_scope(local, r, c, player)):
-            if local[rr][cc] != EMPTY or table[rr][cc] in threat_points:
-                continue
-            axis = _axis(r, c, rr, cc)
-            levels = list(cache[rr * SIZE + cc])
-            local[rr][cc] = player
-            try:
-                levels[axis] = search._direction_level(
-                    local, rr, cc, player, *DIRECTIONS[axis])
-                after = search._classify_levels(levels)
-            finally:
-                local[rr][cc] = EMPTY
-            if after in threat_points:
-                strength = max(strength, threat_points[after])
-        return strength
-    finally:
-        local[r][c] = EMPTY
+_RINGS = tuple(_rings(r, c) for r in range(SIZE) for c in range(SIZE))
+_MASKS = tuple(tuple(sum(1 << i for i in ring) for ring in rings) for rings in _RINGS)
 
 
-def _freeze(value):
-    if isinstance(value, dict):
-        return tuple(sorted((k, _freeze(v)) for k, v in value.items()))
-    if isinstance(value, (tuple, list)):
-        return tuple(map(_freeze, value))
-    return value
+def _side_scores(search, board, side):
+    """正基础分点向邻域分发接应。零分点只接收，避免逐个扫描大量单潜力点。"""
+    table = search.sb if side == BLACK else search.sw
+    grades = {}
+    scores = [0] * (SIZE * SIZE)
+    sources = [0] * (SIZE * SIZE)
+    weak = 0
+    for r, c in search._ordinary_points(board, side):
+        grade = table[r][c]
+        if grade == 3:
+            grade = search._decision_subclass(board, r, c, side, grade)
+        if not 5 <= grade <= 16:
+            continue
+        i = r * SIZE + c
+        grades[i] = grade
+        if grade == 16:
+            weak |= 1 << i
+        elif grade <= 12:
+            sources[i] = search.threat_source(side, i, grade)
+
+    for i, grade in grades.items():
+        if grade == 16:
+            continue
+        base = policy.ORDINARY_VALUES[grade]
+        scores[i] += base
+        source = sources[i]
+        near, far = _RINGS[i]
+        # 普通候选两格取30%，一格取60%。基础分均为10的倍数，整数计算避免同分误差。
+        unit = base * 3 // 10
+        for j in near:
+            if not source or sources[j] != source:
+                scores[j] += 2 * unit
+        for j in far:
+            if not source or sources[j] != source:
+                scores[j] += unit
+    return grades, scores, weak
 
 
-def _choose(rows, quota, limit=4):
-    """按强侧分合榜；五档只参与双侧点的角色/去重视角分配。"""
-    selected, used, seen = [], set(), set()
-    counts = {'a': 0, 'd': 0}
-    qa, qd = quota
-    for _ in range(limit):
-        ranked = []
-        for row in rows:
-            point = row['r'], row['c']
-            if point in used:
-                continue
-            a, d = row['ascore'], row['dscore']
-            if a is None and d is None:
-                continue
-            if a is None:
-                role = 'd'
-            elif d is None:
-                role = 'a'
-            else:
-                da, dd = max(0, qa - counts['a']), max(0, qd - counts['d'])
-                role = 'a' if da > dd or (da == dd and a >= d) else 'd'
-            signature = role, _freeze(row['sig_' + role])
-            if signature in seen:
-                continue
-            score = min(100.0, max(x for x in (a, d) if x is not None))
-            oldbase = max(x for x in (row['a'], row['d']) if x is not None)
-            # 与冻结D一致：同潜力分时先比较未加潜力的分，再按行列稳定排序。
-            key = -score, -score, -oldbase, *point
-            ranked.append((key, row, role, score, signature))
-        if not ranked:
-            break
-        _, row, role, score, signature = min(ranked, key=lambda item: item[0])
-        point = row['r'], row['c']
-        used.add(point)
-        seen.add(signature)
-        counts[role] += 1
-        selected.append((*point, max(1.0, score)))
-    return selected
+def _bid(a, d, both_threats):
+    """双方输入以十分之一分为单位，保留攻防一体奖励的半分精度。"""
+    high, low = (a, d) if a >= d else (d, a)
+    return (2 * high + (low if both_threats else 0)) / 20.0
+
+
+def _sparse_tie(i, weak):
+    near, far = _MASKS[i]
+    return 2 * (near & weak).bit_count() + (far & weak).bit_count()
+
+
+def _ranked(search, board, player):
+    ga, sa, wa = _side_scores(search, board, player)
+    gd, sd, wd = _side_scores(search, board, 3 - player)
+    attack = policy.BID_TENTHS[search._ordinary_gear(player) - 1]
+    defend = 20 - attack
+    high, low = [], []
+    for i in ga.keys() | gd.keys():
+        g, h = ga.get(i, 17), gd.get(i, 17)
+        a = sa[i] * attack if g != 17 else 0
+        d = sd[i] * defend if h != 17 else 0
+        score = _bid(a, d, g <= 12 and h <= 12)
+        side = player if a >= d else 3 - player
+        if g <= 15 or h <= 15:
+            high.append((-score, 0, i, side))
+        else:
+            low.append((-score, i, side))
+    yield from sorted(high)
+    # 高级点去重后不足四个时才会走到这里。特殊邻近只破同分，不进入权重。
+    yield from sorted((score, -max(_sparse_tie(i, wa) if i in ga else 0,
+                                   _sparse_tie(i, wd) if i in gd else 0), i, side)
+                      for score, i, side in low)
 
 
 def select_candidates(search, board, player):
-    """根层与递归共享普通入口；参数在search模块中，纳入既有缓存身份。"""
-    from . import search as policy
-
-    quota = policy.ORDINARY_GEAR_PROFILE[search._ordinary_gear(player)]
-    ordered = {}
-    grades = {}
-    for side, mode in ((player, 'attack'), (3 - player, 'defend')):
-        table = search.sb if side == BLACK else search.sw
-        points = []
-        for r, c in search._ordinary_points(board, side):
-            # 位图只看原始子类，四三必须通过当下盘面的反四判断才可降入普通池。
-            subtype = search._decision_subclass(board, r, c, side, table[r][c])
-            if policy.SUBCLASS_PARENT[subtype] not in (policy.THREAT, policy.POTEN):
-                continue
-            grades[side, r, c] = subtype
-            dual = search._dual_score(board, r, c)
-            actual_mode = 'dual' if dual > 0 else mode
-            # 末尾可选参数保留旧五参数调用兼容；零子类/零dual分同样传递。
-            points.append((r, c, search._candidate_score(
-                board, r, c, side, actual_mode, subtype, dual)))
-        points.sort(key=lambda point: point[2], reverse=True)
-        ordered[side] = points
-
-    # 原生五档名单额外入池，避免每侧前八的预筛丢掉原生去重后的代表。
-    bases = {side: {(r, c): score for r, c, score in points}
-             for side, points in ordered.items()}
-    symmetries = search._board_symmetries(board)
-    # 只在本次调用共享同点同色的签名；原生名单与精筛各自判重、选点。
-    dedup_cache = {}
-    original = search._fallback_by_count(
-        board, *quota, player, True, prescored=bases, symmetries=symmetries,
-        dedup_cache=dedup_cache)
-    pool = {point[:2] for point in original}
-    for points in ordered.values():
-        pool.update(point[:2] for point in points[:policy.ORDINARY_POOL_SIDE])
-    local = [row[:] for row in board]
-    rows = []
-    for r, c in sorted(pool):
-        row = dict(r=r, c=c, a=None, d=None, ascore=None, dscore=None,
-                   sig_a=None, sig_d=None)
-        for role, side in (('a', player), ('d', 3 - player)):
-            if (r, c) not in bases[side]:
-                continue
-            subtype = grades[side, r, c]
-            multiplier = (policy.ORDINARY_A1_MULT if subtype in (5, 6, 7, 8)
-                          else policy.ORDINARY_A2_MULT if subtype in (9, 10, 11, 12)
-                          else 1.0)
-            base = bases[side][r, c]
-            base += ((multiplier - 1.0) * policy.TYPE_SCORE.get(subtype, 0.0)
-                     / policy.SCORE_MAX * 100.0)
-            strength = _potential_strength(search, board, r, c, side,
-                                           policy.GEAR_THREAT_POINTS, local)
-            bonus = policy.ORDINARY_POTENTIAL_WEIGHT * strength / 100.0
-            row[role] = base
-            row[role + 'score'] = min(100.0, base + bonus / policy.SCORE_MAX * 100.0)
-            row['sig_' + role] = search._cached_dedup_sig(
-                board, symmetries, r, c, side, dedup_cache)
-        rows.append(row)
-    return _choose(rows, quota)
+    """每个坐标仅按叫权强侧判重，同分优先进攻。保留既有非零边权下限。"""
+    syms = search._board_symmetries(board)
+    selected, seen = [], set()
+    for negative, _, i, side in _ranked(search, board, player):
+        r, c = divmod(i, SIZE)
+        signature = side, search._dedup_sig(board, syms, r, c, side)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        selected.append((r, c, max(1.0, -negative)))
+        if len(selected) == 4:
+            break
+    return selected

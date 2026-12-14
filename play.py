@@ -26,7 +26,7 @@ from gomoku.session import PlaySession
 from gomoku.tools.external_opponent import ExternalOpponent, discover_opponents
 
 MODE_LABEL = {'ai': '人机', 'pvp': '人人', 'vs': '机机'}
-APP_TITLE = '棋逢小鲸 v1.15.0'
+APP_TITLE = '棋逢小鲸 v1.17.0'
 BUILTIN_OPPONENT = '棋逢小鲸（旗舰）'
 
 

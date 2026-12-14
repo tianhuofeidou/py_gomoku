@@ -25,6 +25,7 @@ class PairTests(unittest.TestCase):
         for proposal in proposals:
             params = proposal['params']
             T.validate(params,base)
+            self.assertEqual((params['my_11'], params['opp_11']), (0., 0.))
             self.assertEqual(T.choose(case['tree']['rows'],params)['c'],2)
             self.assertEqual(proposal['utility_gain'],1.)
             self.assertTrue(all(params[k]==base[k] for k in base if k not in T.LEAF_KEYS))

@@ -220,14 +220,10 @@ class Engine:
         else:
             # 根层和深推使用同一五档普通候选入口，普通池最多4点。
             # 模拟层与真实层共用档位政策，缓存节点沿用旧边而不重新取点。
-            # fallback 候选带 _candidate_score 真实分（dict 形态），
-            # 综合分用于排序和路线质量，普通扣温不包含邻近/经验加分。
+            # 叫权分同时用于路径、回溯和普通耗温，保留超过100的分值。
             # 坐标记忆仍保留查询接口，但不参与候选顺序、权重或落点。
-            pts = {}
-            for (rr, cc), s in [(p[:2], p[2]) for p in
-                                self.search._ordinary_candidates(board, player=player, with_score=True)]:
-                if (rr, cc) not in pts or s > pts[(rr, cc)]:
-                    pts[(rr, cc)] = min(max(float(s), 1.0), 100.0)
+            pts = {(r, c): score for r, c, score in
+                   self.search._ordinary_candidates(board, player=player, with_score=True)}
             # 第四次落子起，谱点只补入根候选；不改递归宽度、温度或五态排序。
             # 使用原综合分作为排序/路线权重，不能把棋谱可信度直接当作温度。
             if book_move is not None:

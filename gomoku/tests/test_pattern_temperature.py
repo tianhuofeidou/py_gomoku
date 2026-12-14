@@ -1,4 +1,4 @@
-"""普通棋型扣温与综合分分离；小场景验证各落子及缓存建边入口。"""
+"""普通步使用完整叫权分扣温；小场景验证各落子及缓存建边入口。"""
 import copy
 import unittest
 from unittest.mock import patch
@@ -19,25 +19,27 @@ class Observer:
 
 
 class PatternTemperatureTests(unittest.TestCase):
-    def test_all_ordinary_subclasses_use_only_type_score(self):
-        d = Engine().deep_search
+    def test_all_ordinary_subclasses_use_full_bid(self):
         for player in (BLACK, WHITE):
-            for sub, raw in S.TYPE_SCORE.items():
-                with self.subTest(player=player, sub=sub), patch.object(d, '_sub_at', return_value=sub):
-                    self.assertAlmostEqual(d._pattern_temperature_weight(player, 7, 7), raw/260.*100.)
-            with patch.object(d, '_sub_at', return_value=17):
-                self.assertEqual(d._pattern_temperature_weight(player, 7, 7), 0.)
-                self.assertEqual(d._dt(0), 203.)
+            for sub in range(5, 17):
+                d = Engine().deep_search
+                state = d.search.sb if player == BLACK else d.search.sw
+                d.search._write_tactical_state(state, player, 7, 7, sub)
+                bid = max(1., S.ORDINARY_VALUES[sub])
+                for turn in (player, 3-player):
+                    self.assertEqual(d._candidate_points(empty_board(), turn), [(7, 7, bid)])
+                    self.assertAlmostEqual(d._dt(bid), 3+200/(1+(bid/150)**2))
 
-    def test_defense_uses_stronger_shape_for_either_mover(self):
+    def test_defense_uses_weighted_bid_for_either_mover(self):
         d = Engine().deep_search
-        d.search.sb[7][7], d.search.sw[7][7] = 17, 10
-        self.assertAlmostEqual(d._pattern_temperature_weight(WHITE, 7, 7), 170/260*100.)
-        self.assertAlmostEqual(d._pattern_temperature_weight(BLACK, 7, 7), 170/260*100.)
-
-    def test_cache_edges_preserve_composite_weight_but_not_its_temperature(self):
+        d.search._write_tactical_state(d.search.sw, WHITE, 7, 7, 10)
+        d.search.gear = {WHITE: 5, BLACK: 1}
         for player in (BLACK, WHITE):
-            for composite in (10., 90.):
+            self.assertEqual(d._candidate_points(empty_board(), player), [(7, 7, 264.)])
+
+    def test_cache_edges_preserve_composite_weight_and_its_temperature(self):
+        for player in (BLACK, WHITE):
+            for composite in (10., 90., 129.6, 393.6):
                 d = Engine().deep_search
                 with patch.object(d, '_tactical_result', return_value=(None, {})), \
                         patch.object(d, '_sub_at', return_value=11):
@@ -47,7 +49,7 @@ class PatternTemperatureTests(unittest.TestCase):
                         d._cache_edges(board, d._tree_root, player, [(1., 7, 7, composite)], 120., player)
                         edge = d._tree_root['edges'][0]
                         self.assertEqual(edge[:4], (7, 7, player, composite))
-                        self.assertEqual(edge[4], 67.)
+                        self.assertAlmostEqual(edge[4], 120 - (3 + 200/(1+(composite/150)**2)))
                         self.assertEqual(edge[5], 1.)
                     finally:
                         d._reuse_active = False
@@ -81,15 +83,17 @@ class PatternTemperatureTests(unittest.TestCase):
             self.assertTrue(rows)
             self.assertEqual(len(observer.steps), 3)
             self.assertEqual([step['weight'] for step in observer.steps], [90.]*3)
-            self.assertEqual([step['cost_weight'] for step in observer.steps], [50.]*3)
-            self.assertEqual([step['cost'] for step in observer.steps], [53.]*3)
-            self.assertEqual([step['temperature'] for step in observer.steps], [-52., -105., -158.])
+            cost = 3 + 200/(1+(90/150)**2)
+            for index, step in enumerate(observer.steps, 1):
+                self.assertEqual(step['cost_weight'], 90.)
+                self.assertAlmostEqual(step['cost'], cost)
+                self.assertAlmostEqual(step['temperature'], 1 - cost*index)
             after = (board, engine.search.sb, engine.search.sw, engine.search._direction_levels,
                      engine.search._position_bits, engine.search._symmetry_mismatches,
                      engine.search.gear, engine.search.gear_progress)
             self.assertEqual(after, before)
 
-    def test_actual_f5_shape_has_weight_fifty_and_cost_fifty_three(self):
+    def test_actual_f5_uses_full_bid_for_either_color(self):
         labels = ('H8','H7','G7','F6','I9','J10','G9','G6','H6')
         original = [(int(p[1:])-1, ord(p[0])-65, BLACK if i%2==0 else WHITE)
                     for i,p in enumerate(labels)]
@@ -100,21 +104,28 @@ class PatternTemperatureTests(unittest.TestCase):
             player = BLACK if swap else WHITE
             d = engine.deep_search
             self.assertEqual(d._sub_at(player, 4, 5), 11)
-            self.assertEqual(d._pattern_temperature_weight(player, 4, 5), 50.)
-            self.assertEqual(d._path_temperature_cost(50., False, 20, 120.), 53.)
+            board = empty_board()
+            for r, c, side in moves:
+                board[r][c] = side
+            from gomoku.core.ordinary_selector import _ranked
+            weight = next(-v for v, _, i, _ in _ranked(engine.search, board, player)
+                          if i == 4*15+5)
+            self.assertGreaterEqual(weight, 80.)
+            self.assertAlmostEqual(d._path_temperature_cost(weight, False, 20, 120.),
+                                   3 + 200/(1+(weight/150)**2))
 
     def test_tactical_gradient_unchanged(self):
         d = Engine().deep_search
         for count, expected in ((0,0.), (7,0.), (8,2.), (15,2.), (16,4.), (24,8.)):
             self.assertEqual(d._path_temperature_cost(100., True, count, 120.), expected)
 
-    def test_changing_type_weight_method_invalidates_cached_tree(self):
+    def test_changing_scale_invalidates_cached_tree(self):
         d = Engine().deep_search
         board = empty_board()
         d._begin_search_cache(board, False)
         old = d._tree_root
         try:
-            with patch.object(d, '_pattern_temperature_weight', return_value=50.):
+            with patch.object(DeepSearch, 'DT_SCALE', 70.):
                 d._begin_search_cache(board, False)
                 self.assertIsNot(d._tree_root, old)
         finally:

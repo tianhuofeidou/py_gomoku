@@ -90,7 +90,8 @@ class BoundaryFit:
             raise ValueError('分界评分预算须为正整数')
         T.validate(initial,base)
         self.initial, self.base = dict(initial), dict(base)
-        self.axes = coordinate_order(seed)
+        # 相对步长无法移动零基准，固定项不占分界搜索预算。
+        self.axes = [key for key in coordinate_order(seed) if base[key] != 0]
         self.ranking = CachedRanking(cases)
         context = T.digest(['leaf-boundary-v1', initial, base, self.axes, budget,
                             self.RADII, self.MAX_DEPTH, self.MIN_WIDTH,
@@ -230,6 +231,8 @@ def batch_gradient(batch, params, base):
             for k, name in enumerate(T.LEAF_KEYS):
                 grad[k] -= gap * sigmoid * (values[i][1][k] - values[j][1][k]) * base[name] / 500 / divisor
     for k, name in enumerate(T.LEAF_KEYS):
+        if base[name] == 0:
+            continue
         relative = params[name] / base[name] - 1
         grad[k] += .002 * relative
         loss += .001 * relative * relative

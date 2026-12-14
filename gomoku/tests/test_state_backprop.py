@@ -18,7 +18,7 @@ class StateBackpropTest(unittest.TestCase):
         deep.T0 = 20.0
         deep.MIN_SEARCH_PLIES = 0
         # 合成状态树预算按每手3温度设计，实际棋型的扣温不属于本夹具。
-        deep._pattern_temperature_weight = lambda *args: 100.0
+        deep._dt = lambda w: 3.0
         board = empty_board()
         before = copy.deepcopy((board, engine.search.sb, engine.search.sw,
                                 engine.search.gear, engine.search.gear_progress))

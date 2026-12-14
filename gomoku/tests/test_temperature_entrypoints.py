@@ -44,14 +44,15 @@ class TemperatureEntrypointsTest(unittest.TestCase):
         from gomoku import protocol
         with patch.object(DeepSearch,'T0',160.), patch.object(DeepSearch,'OPENING_COLD_T0',160.), \
              patch.object(DeepSearch,'MIDDLE_COLD_T0',120.):
-            with patch.object(protocol,'run',side_effect=lambda:self.cold_temperatures()) as run:
+            with patch.object(protocol,'run',side_effect=lambda *, competition:self.cold_temperatures()) as run:
                 self.assertEqual(protocol.main(['--t0','40']),[40.,40.])
-                run.assert_called_once()
+                run.assert_called_once_with(competition=False)
 
     def test_protocol_default_keeps_split_cold_temperatures(self):
         from gomoku import protocol
-        with patch.object(protocol,'run',side_effect=lambda:self.cold_temperatures()):
+        with patch.object(protocol,'run',side_effect=lambda *, competition:self.cold_temperatures()) as run:
             self.assertEqual(protocol.main([]),[160.,120.])
+            run.assert_called_once_with(competition=False)
 
     def test_vs_mode_defaults_and_explicit_temperatures(self):
         from gomoku.cli import vs_mode as V

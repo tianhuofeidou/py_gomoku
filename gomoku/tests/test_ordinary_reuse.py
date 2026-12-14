@@ -1,10 +1,10 @@
-"""普通候选同轮精筛复用与临时棋盘回滚。"""
+"""普通候选叫权复用与临时棋盘回滚。"""
 import copy
 import unittest
 from collections import Counter
 from unittest.mock import patch
 
-from gomoku.core.ordinary_selector import _choose, _potential_strength
+from gomoku.core import ordinary_selector as selector
 from gomoku.core.pattern import PatternAnalyzer
 from gomoku.core.search import Search
 from gomoku.core.utils import BLACK, EMPTY, WHITE, SIZE, empty_board, place
@@ -71,59 +71,34 @@ class OrdinaryReuseTest(unittest.TestCase):
                 self.assertEqual(search._proximity(board, r, c, BLACK),
                                  search._proximity_scan(board, r, c, BLACK))
 
-    def test_ordinary_selector_reuses_classification_and_dual_score(self):
-        board = empty_board()
-        place(board, 7, 7, BLACK)
-        place(board, 5, 5, WHITE)
-        search = Search(PatternAnalyzer())
-        search.rebuild_all(board)
-        expected = [
-            (r, c, side, state[r][c])
-            for side, state in ((WHITE, search.sw), (BLACK, search.sb))
-            for r in range(SIZE) for c in range(SIZE)
-            if board[r][c] == EMPTY and (state[r][c] == 3 or 5 <= state[r][c] <= 16)
-        ]
-        original = search._decision_subclass
-        calls = []
+    def test_no_old_dual_or_lookahead_pass(self):
+        board, search = self._dedup_position()
+        with patch.object(search, '_dual_score', side_effect=AssertionError), \
+                patch.object(search, '_candidate_score', side_effect=AssertionError), \
+                patch.object(search, '_ordinary_points', wraps=search._ordinary_points) as pts:
+            self.assertTrue(search._ordinary_candidates(board, WHITE, with_score=True))
+            self.assertEqual([call.args[1] for call in pts.call_args_list], [WHITE, BLACK])
 
-        def counted(*args):
-            calls.append(args[1:])
-            return original(*args)
-
-        with patch.object(search, '_decision_subclass', side_effect=counted), \
-                patch.object(search, '_dual_score', wraps=search._dual_score) as dual, \
-                patch.object(search, '_candidate_score',
-                             wraps=search._candidate_score) as score:
-            search._ordinary_candidates(board, WHITE, with_score=True)
-        # 仅符合原始子类范围的空点进入初筛；先攻后防，各侧按行优先且只判一次。
-        self.assertEqual(calls, expected)
-        self.assertEqual(len(calls), len(set(calls)))
-        self.assertEqual(score.call_count, dual.call_count)
-        self.assertGreater(score.call_count, 0)
-
-    def test_black_white_order_and_scores_match_scan_reclassification(self):
-        board = empty_board()
-        for r, c, p in ((7, 7, BLACK), (6, 6, WHITE), (7, 8, BLACK),
-                        (8, 7, WHITE), (5, 9, BLACK), (9, 5, WHITE)):
-            place(board, r, c, p)
-        search = Search(PatternAnalyzer())
-        search.rebuild_all(board)
-        for player in (BLACK, WHITE):
-            with self.subTest(player=player):
-                optimized = search._ordinary_candidates(
-                    board, player, with_score=True)
-                score = search._candidate_score
-
-                def rescore(b, r, c, side, mode, *_cached):
-                    return score(b, r, c, side, mode)
-
-                with patch.object(search, '_candidate_score', side_effect=rescore), \
-                        patch.object(Search, '_proximity',
-                                     new=lambda self, b, r, c, side:
-                                     self._proximity_scan(b, r, c, side)):
-                    reference = search._ordinary_candidates(
-                        board, player, with_score=True)
-                self.assertEqual(optimized, reference)
+    def test_side_scores_equal_independent_neighbor_scan(self):
+        from gomoku.core.search import ORDINARY_VALUES
+        for symmetric in (False, True):
+            board, search = self._dedup_position(symmetric)
+            for side in (BLACK, WHITE):
+                grades, values, weak = selector._side_scores(search, board, side)
+                for i, g in grades.items():
+                    r, c = divmod(i, SIZE)
+                    expected = ORDINARY_VALUES[g]
+                    src = search.threat_source(side, i, g) if g <= 12 else 0
+                    for j, h in grades.items():
+                        a, b = divmod(j, SIZE)
+                        distance = max(abs(r-a), abs(c-b))
+                        if distance not in (1, 2):
+                            continue
+                        if src and h <= 12 and src == search.threat_source(side, j, h):
+                            continue
+                        expected += ORDINARY_VALUES[h] * (0.6 if distance == 1 else 0.3)
+                    self.assertEqual(values[i], expected)
+                    self.assertEqual(bool(weak & (1 << i)), g == 16)
 
     def test_proximity_scan_is_independent_reference(self):
         """默认缓存的查表值与原始逐格扫描逐点一致。"""
@@ -136,29 +111,12 @@ class OrdinaryReuseTest(unittest.TestCase):
         self._assert_proximity_matches_scan(search, board)
 
     def test_selector_reuses_side_scores_and_symmetries(self):
-        board = empty_board()
-        place(board, 7, 7, BLACK)
-        search = Search(PatternAnalyzer())
-        search.rebuild_all(board)
-        score_calls = []
-        symmetry_calls = []
-        score = search._candidate_score
-        symmetry = search._board_symmetries
-
-        def count_score(*args):
-            score_calls.append(args[1:5])
-            return score(*args)
-
-        def count_symmetry(*args):
-            symmetry_calls.append(1)
-            return symmetry(*args)
-
-        with patch.object(Search, '_candidate_score', side_effect=count_score), \
-                patch.object(Search, '_board_symmetries', side_effect=count_symmetry):
-            got = search._ordinary_candidates(board, WHITE, with_score=True)
-        self.assertTrue(got)
-        self.assertEqual(len(score_calls), len(set(score_calls)))
-        self.assertEqual(len(symmetry_calls), 1)
+        board, search = self._dedup_position()
+        with patch.object(selector, '_side_scores', wraps=selector._side_scores) as scores, \
+                patch.object(search, '_board_symmetries', wraps=search._board_symmetries) as sym:
+            search._ordinary_candidates(board, WHITE, True)
+            self.assertEqual([c.args[2] for c in scores.call_args_list], [WHITE, BLACK])
+            sym.assert_called_once_with(board)
 
     @staticmethod
     def _dedup_position(symmetric=False):
@@ -177,31 +135,16 @@ class OrdinaryReuseTest(unittest.TestCase):
     def _signature_calls(spy):
         return Counter(call.args[2:] for call in spy.call_args_list)
 
-    def test_dedup_signatures_match_unshared_native_reference(self):
+    def test_signatures_only_evaluated_once_and_stop_at_four(self):
         for symmetric in (False, True):
             board, search = self._dedup_position(symmetric)
-            self.assertEqual(len(search._board_symmetries(board)) > 1, symmetric)
-            fallback = search._fallback_by_count
-
-            def unshared_native(*args, **kwargs):
-                # 只切断原生阶段的字典传递；两阶段照常取真实签名，模拟旧路径。
-                kwargs.pop('dedup_cache', None)
-                return fallback(*args, **kwargs)
-
             for player in (BLACK, WHITE):
-                with self.subTest(symmetric=symmetric, player=player), \
-                        patch.object(search, '_dedup_sig', wraps=search._dedup_sig) as sig:
-                    with patch.object(search, '_fallback_by_count', side_effect=unshared_native):
-                        reference = search._ordinary_candidates(board, player, with_score=True)
-                    old_calls = self._signature_calls(sig)
-                    sig.reset_mock()
-                    reused = search._ordinary_candidates(board, player, with_score=True)
-                    new_calls = self._signature_calls(sig)
-                    self.assertTrue(reference)
-                    self.assertEqual(reused, reference)
-                    if not symmetric:
-                        self.assertIn(2, old_calls.values())  # 原生名单与精筛确实重合
-                    self.assertEqual(new_calls, Counter({point: 1 for point in old_calls}))
+                with patch.object(search, '_dedup_sig', wraps=search._dedup_sig) as sig:
+                    points = search._ordinary_candidates(board, player, True)
+                calls = self._signature_calls(sig)
+                self.assertTrue(points)
+                self.assertEqual(set(calls.values()), {1})
+                self.assertEqual(sig.call_args.args[2:4], points[-1][:2])
 
     def test_same_coordinate_keeps_separate_black_and_white_signatures(self):
         board, search = self._dedup_position()
@@ -210,11 +153,9 @@ class OrdinaryReuseTest(unittest.TestCase):
         black = search._dedup_sig(board, syms, r, c, BLACK)
         white = search._dedup_sig(board, syms, r, c, WHITE)
         self.assertNotEqual(black, white)
-        with patch('gomoku.core.ordinary_selector._choose', wraps=_choose) as choose:
-            search._ordinary_candidates(board, BLACK, with_score=True)
-        rows = choose.call_args.args[0]
-        signatures = {(row['r'], row['c']): (row['sig_a'], row['sig_d']) for row in rows}
-        self.assertEqual(signatures[(r, c)], (black, white))
+        for side in (BLACK, WHITE):
+            rows = list(selector._ranked(search, board, side))
+            self.assertEqual(sum(i == r*SIZE+c for _, _, i, _ in rows), 1)
 
     def test_dedup_signatures_are_recomputed_on_each_call(self):
         board, search = self._dedup_position()
@@ -243,23 +184,10 @@ class OrdinaryReuseTest(unittest.TestCase):
                 search._ordinary_candidates(board, BLACK, with_score=True)
         self.assertEqual(board, before)
 
-    def test_reused_potential_board_restores_after_nested_error(self):
-        board = empty_board()
-        place(board, 7, 7, BLACK)
-        search = Search(PatternAnalyzer())
-        search.rebuild_all(board)
-        local = copy.deepcopy(board)
-        before = copy.deepcopy(local)
-        def fail_once(*args):
-            raise RuntimeError('probe')
-
-        with patch.object(search, '_direction_level', side_effect=fail_once):
-            with self.assertRaises(RuntimeError):
-                _potential_strength(search, board, 7, 8, BLACK,
-                                    {0: 30, 1: 40}, local)
-        self.assertEqual(local, before)
-        self.assertEqual(board[7][8], 0)
-
-
-if __name__ == '__main__':
-    unittest.main()
+    def test_read_only_support_exception_restores_board(self):
+        board, search = self._dedup_position()
+        before = copy.deepcopy((board, search.sb, search.sw, search._direction_sources))
+        with patch.object(search, 'threat_source', side_effect=RuntimeError('probe')):
+            with self.assertRaisesRegex(RuntimeError, 'probe'):
+                search._ordinary_candidates(board, BLACK, True)
+        self.assertEqual((board, search.sb, search.sw, search._direction_sources), before)

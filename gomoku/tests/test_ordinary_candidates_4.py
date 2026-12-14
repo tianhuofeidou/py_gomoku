@@ -1,14 +1,4 @@
-# -*- coding: utf-8 -*-
-"""普通候选 D（v1.15.0）宽度、对称、回滚与原生初选定向检查。
-
-v1.15.0 起普通入口不再是固定“2 攻 2 防”或旧 Δ+召回：
-- `_ordinary_candidates` 调用 `ordinary_selector.select_candidates`；
-- 五档档位只提供攻防配额，最终合榜最多 4 点；
-- 首阶段初选复用 `_fallback_by_count` 的原生评分、签名去重和占点排除；
-- 精筛权重取强侧 max，不再叠加弱侧 0.25，也不再把潜力算作胜势。
-
-冻结盘面 SYM_STONES / M10 来自本目录既有普通候选回归，均为真实小棋谱。
-"""
+"""普通叫权宽度、对称、回滚与旧配额工具边界。"""
 import copy
 import unittest
 from unittest.mock import patch
@@ -16,7 +6,6 @@ from unittest.mock import patch
 from gomoku.core import ordinary_selector
 from gomoku.core.deep_search import DeepSearch
 from gomoku.core.engine import Engine
-from gomoku.core.ordinary_selector import _potential_strength
 from gomoku.core.pattern import PatternAnalyzer
 from gomoku.core.search import GEAR_THREAT_POINTS, Search
 from gomoku.core.utils import empty_board, place, BLACK, WHITE, SIZE, EMPTY
@@ -86,7 +75,7 @@ class OrdinaryCandidatesFourTest(unittest.TestCase):
         internal = deep._candidate_points(board, BLACK, 5, plies=1)
         self.assertEqual(root, expected)
         self.assertEqual(internal, expected)
-        # D 的硬上限是 4；SYM_STONES 是既有冻结稠密盘面，本轮实测恰为 4。
+        # 普通候选上限是 4；SYM_STONES 是既有冻结稠密盘面，本轮实测恰为 4。
         self.assertEqual(len(root), 4)
         self.assertLessEqual(len(root), 4)
         self.assertLessEqual(len(internal), 4)
@@ -106,11 +95,7 @@ class OrdinaryCandidatesFourTest(unittest.TestCase):
                     self.assertAlmostEqual(
                         search._candidate_score(board, r, c, BLACK, mode),
                         search._candidate_score(board, rr, cc, WHITE, mode))
-                self.assertEqual(
-                    _potential_strength(search, board, r, c, BLACK,
-                                        GEAR_THREAT_POINTS),
-                    _potential_strength(search, board, rr, cc, WHITE,
-                                        GEAR_THREAT_POINTS))
+                self.assertEqual(search.sb[r][c], search.sw[rr][cc])
         black = search._ordinary_candidates(board, BLACK, with_score=True)
         white = search._ordinary_candidates(board, WHITE, with_score=True)
         self.assertLessEqual(len(black), 4)

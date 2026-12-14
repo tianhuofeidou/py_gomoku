@@ -63,8 +63,7 @@ class CurrentLeafScoreTest(unittest.TestCase):
         ds = Engine().deep_search
         self.assertIs(ds.MY_SUB_VALUE, ds.OPP_SUB_VALUE)
         self.assertEqual(ds.MY_SUB_VALUE[5:17],
-                         (325.0, 275.0, 230.0, 185.0, 275.0, 230.0,
-                          170.0, 115.0, 90.0, 67.5, 45.0, 22.5))
+                         (320, 220, 140, 80, 320, 220, 140, 80, 140, 80, 40, 0))
 
     @staticmethod
     def _score(e, b, player=WHITE, ctx_branch=None):
@@ -129,10 +128,10 @@ class CurrentLeafScoreTest(unittest.TestCase):
 
     def test_no_kill_sum_and_tax(self):
         e, b = engine_with([])
-        set_cell_state(e, WHITE, 7, 7, 5)   # a1_bbb = 325
-        set_cell_state(e, BLACK, 7, 8, 13)  # b_bbb = 90
+        set_cell_state(e, WHITE, 7, 7, 5)   # a1_bbb = 320
+        set_cell_state(e, BLACK, 7, 8, 13)  # b_bbb = 140
         score = self._score(e, b)
-        expected = 0.05 * 235 + 475 * (1 - math.exp(-235 / 500.0))
+        expected = 0.05 * 180 + 475 * (1 - math.exp(-180 / 500.0))
         self.assertAlmostEqual(score, expected)
 
     def test_five_gears_do_not_change_ordinary_leaf(self):
@@ -161,11 +160,11 @@ class CurrentLeafScoreTest(unittest.TestCase):
 
     def test_negative_diff(self):
         e, b = engine_with([])
-        set_cell_state(e, WHITE, 7, 7, 13)  # 我方 b_bbb = 90
-        set_cell_state(e, BLACK, 7, 8, 5)   # 对方 a1_bbb = 325
-        set_cell_state(e, BLACK, 8, 8, 5)   # 对方 a1_bbb = 325
+        set_cell_state(e, WHITE, 7, 7, 13)  # 我方 b_bbb = 140
+        set_cell_state(e, BLACK, 7, 8, 5)
+        set_cell_state(e, BLACK, 8, 8, 5)   # 两点各获相邻点 320 × 40% 的接应分
         score = self._score(e, b)
-        expected = -(0.05 * 560 + 475 * (1 - math.exp(-560 / 500.0)))
+        expected = -(0.05 * 756 + 475 * (1 - math.exp(-756 / 500.0)))
         self.assertAlmostEqual(score, expected)
 
     def test_occupied_cells_ignored(self):
@@ -182,7 +181,9 @@ class CurrentLeafScoreTest(unittest.TestCase):
                 set_cell_state(e, WHITE, r, c, 5)
         score = self._score(e, b)
         self.assertGreater(score, 1000.0)
-        self.assertAlmostEqual(score, 0.05 * 73125 + 475 * (1 - math.exp(-146.25)))
+        # 满表有序邻点对，半径1和2的累计数量分别由每轴43、69个有序对给出。
+        raw = 320 * (225 + .4 * (43**2 - 225) + .2 * (69**2 - 43**2))
+        self.assertAlmostEqual(score, 0.05 * raw + 475 * (1 - math.exp(-raw / 500.)))
 
     def test_ctx_branch_does_not_affect_score(self):
         e, b = engine_with([])
@@ -298,7 +299,7 @@ class FatalRatioTest(unittest.TestCase):
         e = Engine()
         e.deep_search.T0 = 160.0
         # 合成分母测试必须走到递归替身；空盘真实纯棋型分不属于本用例。
-        e.deep_search._pattern_temperature_weight = lambda *args: 100.0
+        e.deep_search._dt = lambda w: 3.0
         board = empty_board()
         root = (7, 7)
 

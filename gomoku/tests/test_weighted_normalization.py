@@ -51,7 +51,7 @@ class WeightedNormalizationTest(unittest.TestCase):
                         engine.search.gear_progress, engine.search._gear_active))
                     leaves = capture_leaves(engine.deep_search)
                     result = engine.analyze_turn(board, defender, complete_scores=complete)
-                    # 固定2攻2防及新终止政策会改变最优点；此处验证归一性质，
+                    # 叫权和耗温会改变搜索树，此处验证归一性质，
                     # 不把旧树选出的I6当作新树的独立棋力真值。
                     self.assertIn(tuple(result['part4_result']['move']), [point('I6'),point('D1'),point('H5')])
                     ranked = result['part4_result']['ranked']
@@ -60,7 +60,10 @@ class WeightedNormalizationTest(unittest.TestCase):
                                      {point('I6'), point('D1'), point('H5')})
                     self.assertEqual(tuple(result['part4_result']['move']),
                                      (ranked[0]['r'],ranked[0]['c']))
-                    self.assertEqual([row['state_name'] for row in ranked], ['无'] * 3)
+                    self.assertEqual([row['state_name'] for row in ranked], ['存在必败'] * 3)
+                    for row in ranked:
+                        self.assertEqual((row['state'], row['child_state'], row['forced']),
+                                         (DeepSearch.STATE_EXISTS_LOSE, 'exists_lose', 0))
                     for higher, lower_row in zip(ranked, ranked[1:]):
                         self.assertGreater(higher['score'], lower_row['score'])
                     lower = min(row['score'] for row in leaves)

@@ -18,6 +18,8 @@
 # 刷新黑白两张表。两端尾部取满后与全盘重算逐格一致，无需状态区兜底。
 # ============================================================
 
+from time import monotonic
+
 from .utils import SIZE, EMPTY, BLACK, WHITE, DIRECTIONS, in_board
 from .pattern import PatternAnalyzer
 
@@ -118,6 +120,31 @@ DIR_LEVEL = {
 # 同轴两条冲四仍占一个方向槽，但有两个不同的成五点。
 DIR_DOUBLE_FOUR = 6
 
+
+def _source_windows(index, axis, length):
+    """含假设落点的四格或五格窗口。四格须同时有两端，才可能补成活四。"""
+    r, c = divmod(index, SIZE)
+    dr, dc = DIRECTIONS[axis]
+    stride = dr * SIZE + dc
+    margin = 1 if length == 4 else 0
+    for start in range(1 - length, 1):
+        end = start + length - 1
+        if not (in_board(r + (start-margin)*dr, c + (start-margin)*dc)
+                and in_board(r + (end+margin)*dr, c + (end+margin)*dc)):
+            continue
+        inside = sum(1 << (index + k * stride) for k in range(start, end+1) if k)
+        ends = ((1 << (index + (start-1)*stride)) | (1 << (index + (end+1)*stride))
+                if margin else 0)
+        yield inside, ends
+
+
+# 只存几何信息，不含局面。内格掩码不含假设落点。
+_SOURCE_WINDOWS = tuple(
+    tuple(tuple(tuple(_source_windows(index, axis, length)) for length in (5, 4))
+          for axis in range(len(DIRECTIONS)))
+    for index in range(SIZE * SIZE))
+
+
 # ============================================================
 # 候选点评分常量（占位值，待调优——集中管理，为遗传算法留接口）
 # ============================================================
@@ -181,7 +208,7 @@ TYPE_SCORE = {
 }
 
 # ============================================================
-# 普通候选五档策略，关闭时采用均衡配额。
+# 普通候选五档策略，关闭时采用均衡叫权。
 GEAR_ENABLED = True
 DEFAULT_GEAR = 3
 
@@ -192,12 +219,10 @@ ORDINARY_GEAR_PROFILE = {1: (0, 4), 2: (1, 3), 3: (2, 2), 4: (3, 1), 5: (4, 0)}
 GEAR_PROGRESS_LIMIT = 100
 # 状态表描述“下一空点落下后的棋型”：0对应已有冲四，1对应已有活三。
 GEAR_THREAT_POINTS = {0: 30, 1: 40, 2: 100, 3: 80, 4: 60}
-# 普通候选D参数：仅精筛加权，纯棋型耗温仍读取原TYPE_SCORE。
-ORDINARY_POOL_SIDE = 8
-ORDINARY_A1_MULT = 1.2
-ORDINARY_A2_MULT = 1.2
-ORDINARY_POTENTIAL_WEIGHT = 30.0
-ORDINARY_POLICY = 'ordinary-d-p8-family12-p30-merged-v1'
+# 叫权倍率用十分位整数表示。普通点与叶子接应共用同一份基础表。
+BID_TENTHS = (8, 9, 10, 11, 12)
+ORDINARY_VALUES = (0, 0, 0, 0, 0, 320, 220, 140, 80, 320, 220, 140, 80, 140, 80, 40, 0, 0)
+ORDINARY_POLICY = 'bid-gear-support-v2'
 
 
 class SearchScope:
@@ -293,6 +318,7 @@ class Search:
     供 engine（决策编排）与 deep_search（候选/应手来源）使用。"""
 
     def __init__(self, pattern):
+        self.vcf_deadline = None  # 协议比赛本手的结算时间，日常搜索不设限。
         self.pattern = pattern                # PatternAnalyzer 实例
         self.scope = SearchScope()            # 棋段区计算（增量更新的唯一范围来源）
         self.sb = [[17] * SIZE for _ in range(SIZE)]   # 黑状态表（none=17）
@@ -313,6 +339,11 @@ class Search:
         self._direction_levels = {
             BLACK: [[5] * len(DIRECTIONS) for _ in range(SIZE * SIZE)],
             WHITE: [[5] * len(DIRECTIONS) for _ in range(SIZE * SIZE)],
+        }
+        # 按方向保存威胁依赖的实际棋子位图，非威胁方向为零。
+        self._direction_sources = {
+            p: [[0] * len(DIRECTIONS) for _ in range(SIZE * SIZE)]
+            for p in (BLACK, WHITE)
         }
         # 黑白独立的默认邻近度缓存；保存到已占格，落点自身不计入。
         self._proximity_tables = {
@@ -427,7 +458,8 @@ class Search:
         """成对恢复子类表及其索引、方向缓存和五档进度。"""
         tables = {id(table): table for table in (
             self.sb, self.sw,
-            self._direction_levels[BLACK], self._direction_levels[WHITE])}
+            self._direction_levels[BLACK], self._direction_levels[WHITE],
+            self._direction_sources[BLACK], self._direction_sources[WHITE])}
         tables.update({id(table): table for table in self._proximity_tables.values()})
         for (sid, r, c), old in journal.items():
             if sid == id(self):
@@ -468,6 +500,26 @@ class Search:
                 index = rr * SIZE + cc
                 self._write_proximity(player, index, table[index] + weight, journal)
 
+    def _source_mask(self, player, index, axis, level):
+        """旧试删语义：只有所有可延续窗口都需要的棋子，移除后才会改变档位。"""
+        own = self._position_bits[player - 1]
+        other = self._position_bits[2 - player]
+        # 冲四在五格内已有三颗支撑子；活三在两端开放的四格内已有两颗。
+        required = 5 - level
+        common = None
+        for inside, ends in _SOURCE_WINDOWS[index][axis][level - 2]:
+            stones = own & inside
+            if (stones.bit_count() == required and not other & inside
+                    and not (own | other) & ends):
+                common = stones if common is None else common & stones
+        return common or 0
+
+    def threat_source(self, player, index, grade):
+        """仅读取当前空点的有效威胁轴。反四降级后的四三取冲四轴。"""
+        axis = 2 if grade <= 8 else 3
+        levels = self._direction_levels[player][index]
+        return self._direction_sources[player][index][levels.index(axis)] if axis in levels else 0
+
     def _update(self, board, region, move_r, move_c, journal=None):
         """棋段区只重算受本手影响的方向，其他方向沿用上次同步后的档位。"""
         for r, c in region:
@@ -493,6 +545,10 @@ class Search:
                 finally:
                     board[r][c] = EMPTY
                 levels = self._direction_levels[player]
+                # 同档位也可能换了支撑子。退出威胁档时同步清零。
+                if level in (2, 3) or levels[index][axis] in (2, 3):
+                    source = self._source_mask(player, index, axis, level) if level in (2, 3) else 0
+                    self._write_state(self._direction_sources[player], index, axis, source, journal)
                 # 子类没变时方向档位也可能已变，仍须独立记录并回滚。
                 self._write_state(levels, index, axis, level, journal)
                 self._write_tactical_state(
@@ -514,14 +570,19 @@ class Search:
                     black_bits |= 1 << (r * SIZE + c)
                 elif board[r][c] == WHITE:
                     white_bits |= 1 << (r * SIZE + c)
+        self._position_bits = (black_bits, white_bits)
+        for r in range(SIZE):
+            for c in range(SIZE):
                 index = r * SIZE + c
                 for player, state in ((BLACK, self.sb), (WHITE, self.sw)):
                     levels = (self._point_levels(board, r, c, player)
                               if board[r][c] == EMPTY else [5] * len(DIRECTIONS))
                     self._direction_levels[player][index][:] = levels
+                    self._direction_sources[player][index][:] = [
+                        self._source_mask(player, index, axis, lv) if lv in (2, 3) else 0
+                        for axis, lv in enumerate(levels)]
                     state[r][c] = (self._classify_levels(levels)
                                    if board[r][c] == EMPTY else 17)
-        self._position_bits = (black_bits, white_bits)
         self._rebuild_subclass_indexes(board)
         for player, table in self._proximity_tables.items():
             for r in range(SIZE):
@@ -798,7 +859,7 @@ class Search:
         """在真实双状态表上穷尽连续冲四路线；有证明时返回第一手，否则None。
 
         只在调用方已确认进入 opp-vcf/opp-d33 时使用。每个分支都同步模拟棋盘与
-        Search 状态并 journal 回滚；memo 仅属于本次检测，不设深度、节点或时间上限。
+        Search 状态并 journal 回滚；memo 仅属于本次检测，日常无上限，比赛到结算时间放弃未完成的证明。
         """
         memo = {}
 
@@ -847,6 +908,8 @@ class Search:
             starts = required or ((r, c) for r in range(SIZE) for c in range(SIZE)
                                   if board[r][c] == EMPTY and state[r][c] in FOUR_GRADES)
             for r, c in starts:
+                if self.vcf_deadline is not None and monotonic() >= self.vcf_deadline:
+                    return None
                 if state[r][c] not in FOUR_GRADES:
                     continue
 
@@ -1119,11 +1182,11 @@ class Search:
 
     def _candidate_score(self, board, r, c, player, mode,
                          decision_subclass=None, dual_score=None):
-        """候选点综合分（无必杀时平滑加权，不暴力分档），标准化到满分 100：
+        """谱着、合法兜底和显式配额工具沿用的旧综合分，标准化到满分 100：
         分 = (棋型分 + 邻近归一×30 + 攻防一体) / 260 × 100
         棋型分覆盖威胁(1)与潜力(2)（无必杀时布局点也可入选）。
         三参数平滑融合：威胁为主，邻近/攻防作为加分，避免"只有威胁定生死"的暴力分层。
-        decision_subclass 与 dual_score 可由普通初筛直接传入；None 表示旧调用
+        decision_subclass 与 dual_score 可由调用方直接传入；None 表示旧调用
         方未提供缓存值（0 是有效子类或分值）。默认邻近权重用表查询；仅参数
         字典与独立默认副本相等时启用，原地调参会精确回退扫描。
         注：已回退"查表颜色与邻近视角分离"的修改（该修改导致引擎执黑时防守
@@ -1276,7 +1339,7 @@ class Search:
         return cache[key]
 
     def _ordinary_candidates(self, board, player=WHITE, with_score=False):
-        """普通候选D：原生初选、局部潜力和合榜精筛，根层/递归最多4点。"""
+        """普通候选按五档叫权，强侧签名去重，根层/递归最多4点。"""
         from .ordinary_selector import select_candidates
         points = select_candidates(self, board, player)
         return points if with_score else [point[:2] for point in points]

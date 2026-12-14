@@ -117,16 +117,13 @@ class OrdinaryIndexTest(unittest.TestCase):
                                      defensible)
                     self._assert_index(search, board)
                     self._assert_matches_scan(search, board)
-                    with patch.object(search, '_fallback_by_count',
-                                      wraps=search._fallback_by_count) as native:
-                        search._ordinary_candidates(board, attacker, with_score=True)
-                    bases = native.call_args.kwargs['prescored']
-                    self.assertEqual(point in bases[attacker], defensible)
+                    from gomoku.core.ordinary_selector import _side_scores
+                    grades, scores, _ = _side_scores(search, board, attacker)
+                    self.assertEqual(7 * 15 + 3 in grades, defensible)
                     if defensible:
-                        # 有降级分也不能进入原生五档名单，哪怕没有其他候选竞争。
-                        self.assertEqual(search._fallback_by_count(
-                            board, 1, 0, attacker, True,
-                            prescored={attacker: {point: bases[attacker][point]}}), [])
+                        self.assertEqual(grades[7 * 15 + 3],
+                                         search._decision_subclass(board, *point, attacker, 3))
+                        self.assertGreater(scores[7 * 15 + 3], 0)
 
     def test_nested_journals_restore_even_when_on_move_raises(self):
         search, board = Search(PatternAnalyzer()), empty_board()

@@ -119,7 +119,7 @@ class FixedMoveSearchTests(unittest.TestCase):
         rank.assert_called_once_with(board,{(7,7):1.},BLACK)
         child = engine.deep_search._tree_root['children'][(7,7,BLACK)]
         self.assertIsNotNone(child['move_result'])
-        self.assertAlmostEqual(child['frontier']['temperature'],12.-engine.deep_search._dt(0.))
+        self.assertAlmostEqual(child['frontier']['temperature'],12.-engine.deep_search._dt(1.))
         self.assertLess(child['frontier']['temperature'],0.)
         self.assertEqual(snapshot(engine,board),before)
         self.assertNotEqual(result['part4_result']['ranked'][0]['score'],1e9)

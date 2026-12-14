@@ -33,6 +33,14 @@ def drive(fitter):
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_zero_base_is_fixed_in_relative_search(self):
+        base = T.defaults()
+        fit = F.BoundaryFit(island_cases(), base, base, seed=2, budget=10)
+        for key in ('my_11', 'opp_11'):
+            self.assertEqual(T.bounds(base, key), (0., 0.))
+            self.assertEqual(T.project(dict(base, **{key: 1.}), base)[key], 0.)
+            self.assertNotIn(key, fit.axes)
+
     def test_parameter_scope_restores_memory_after_failure(self):
         params=T.defaults()
         with mock.patch.object(T.Engine,'_memory_bonus',return_value={(4,1):30}) as original:

@@ -84,7 +84,7 @@ class TacticalTemperatureTest(unittest.TestCase):
                     self.assertEqual(leaves[0]['score_player'], player)
                     self.assertIsNone(leaves[0]['next_reason'])
                     self.assertFalse(leaves[0]['kill_active'], '未落普通步，不能产生落子后的新威胁')
-                    self.assertEqual(costs, [deep._dt(deep._pattern_temperature_weight(player, 7, 7))])
+                    self.assertEqual(costs, [deep._dt(60.)])
                     self.assertEqual(snapshot(engine, board), before)
 
     def test_unrelated_root_is_not_free_even_when_board_has_tactical_points(self):

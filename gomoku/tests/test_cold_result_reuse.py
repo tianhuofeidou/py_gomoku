@@ -58,7 +58,7 @@ class ColdResultReuseTest(unittest.TestCase):
 
         before = snapshot()
         with ExitStack() as stack:
-            stack.enter_context(patch.object(deep, '_pattern_temperature_weight', return_value=100.))
+            stack.enter_context(patch.object(deep, '_dt', return_value=3.))
             stack.enter_context(patch.object(engine.search, '_record_gear_threats', return_value=None))
             stack.enter_context(patch.object(deep, '_candidate_points', side_effect=candidates))
             stack.enter_context(patch.object(deep, '_tactical_result', return_value=(None, {})))

@@ -225,7 +225,7 @@ class UnifiedProofSearchTest(unittest.TestCase):
         value,blocked=d._continuation_temperature(dict(state=0,path_weight=1.,depth=0,
                                     temperature=-150.,score=0.,extension_state=(0,0,0)), depth=0)
         self.assertFalse(blocked)
-        self.assertEqual(value,-86.)
+        self.assertEqual(value,64.)
 
 
 if __name__=='__main__':

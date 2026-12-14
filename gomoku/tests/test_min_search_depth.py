@@ -44,7 +44,6 @@ class MinSearchDepthTests(unittest.TestCase):
         before=state(engine,board)
         with patch.object(DeepSearch,'DT_M',200.),patch.object(DeepSearch,'MIN_SEARCH_PLIES',limit), \
                 patch.object(d,'_candidate_points',side_effect=candidates), \
-                patch.object(d,'_pattern_temperature_weight',return_value=25.), \
                 patch.object(d,'_tactical_result',return_value=(None,{})), \
                 patch.object(d,'_check_win',side_effect=lambda b,*args: count(b)==win_at):
             rows=d.rank_candidates(board,{points[0]:25.},player)
@@ -88,14 +87,14 @@ class MinSearchDepthTests(unittest.TestCase):
                     self.assertEqual(len(observer.steps),depth)
                     self.assertTrue(rows)
                     self.assertEqual([round(s['temperature'],4) for s in observer.steps],
-                                     [round(1.-115.5*i,4) for i in range(1,depth+1)])
+                                     [round(1.-(3+200/(1+(25/150)**2))*i,4) for i in range(1,depth+1)])
                     self.assertTrue(all(not s['tactical'] for s in observer.steps))
                     self.assertTrue(all(s['tactical_count']==0 for s in observer.steps))
                     node=d._tree_root
                     for _ in range(depth):
                         node=next(iter(node['children'].values()))
                     self.assertEqual(node['frontier']['depth'],depth)
-                    self.assertAlmostEqual(node['frontier']['temperature'],1.-115.5*depth)
+                    self.assertAlmostEqual(node['frontier']['temperature'],1.-(3+200/(1+(25/150)**2))*depth)
 
     def test_actual_terminal_can_stop_before_three(self):
         for player in (BLACK,WHITE):

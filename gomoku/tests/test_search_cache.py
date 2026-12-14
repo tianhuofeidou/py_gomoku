@@ -297,7 +297,7 @@ class SearchCacheTest(unittest.TestCase):
 
     # ---------- 欠温续算 ----------
 
-    def test_frontier_resume_uses_credit_plus_negative_temperature(self):
+    def test_frontier_resume_forgives_debt_at_new_root_once(self):
         engine, board = build()
         deep = engine.deep_search
         deep.T0 = 80.0
@@ -307,10 +307,10 @@ class SearchCacheTest(unittest.TestCase):
             node = deep._new_tree_node(deep._position_key(board))
             node['frontier'] = dict(player=BLACK, temperature=-15.0,
                                     path_weight=1.0, epoch=0)
-            self.assertAlmostEqual(deep._resume_temperature(node, BLACK, 999.0, depth=0), 49.0)
+            self.assertAlmostEqual(deep._resume_temperature(node, BLACK, 999.0, depth=0), 64.0)
             self.assertEqual(deep.cache_stats['frontier_resumes'], 1)
             # 同方同局重复调用：返回值复用，不重复拨温/计数。
-            self.assertAlmostEqual(deep._resume_temperature(node, BLACK, 999.0, depth=0), 49.0)
+            self.assertAlmostEqual(deep._resume_temperature(node, BLACK, 999.0, depth=0), 64.0)
             self.assertEqual(deep.cache_stats['frontier_resumes'], 1)
             # 无旧末端、或旧末端不是同一方：保持本轮入口温度。
             empty_node = deep._new_tree_node(deep._position_key(board))
@@ -333,7 +333,7 @@ class SearchCacheTest(unittest.TestCase):
             left['frontier'] = dict(player=BLACK, temperature=-15.0,
                                     path_weight=1.0, epoch=0)
             deep._tree_epoch = 1
-            self.assertAlmostEqual(deep._resume_temperature(left, BLACK, 999.0, depth=0), 49.0)
+            self.assertAlmostEqual(deep._resume_temperature(left, BLACK, 999.0, depth=0), 64.0)
             self.assertEqual(deep._resume_temperature(right, BLACK, 123.0, depth=0), 123.0)
             self.assertIsNot(left['resume_values'], right['resume_values'])
             # 聚合分数键包含入口温度/路径权重，不同路径不共用结果。
@@ -356,7 +356,7 @@ class SearchCacheTest(unittest.TestCase):
 
         normal, blocked = deep._continuation_temperature(frontier(), depth=4)
         self.assertFalse(blocked)
-        self.assertEqual(normal, 17.0)  # -15 + 64 * 2**(-4/4)
+        self.assertEqual(normal, 27.0)  # 32 - 15 * 4/12
         high_score, _ = deep._continuation_temperature(frontier(score=900.0), depth=4)
         self.assertEqual(high_score, normal, '评分不能再额外加温')
         low_weight, low_weight_blocked = deep._continuation_temperature(
@@ -367,6 +367,10 @@ class SearchCacheTest(unittest.TestCase):
             frontier(depth=100), depth=12)
         self.assertFalse(deep_blocked, '不再按保存时旧深度8硬截断')
         self.assertEqual(deep_leaf, -7.0)
+        for distance, expected in ((0, 64.), (4, 28.), (8, 8.), (12, -4.), (16, -8.)):
+            with self.subTest(distance=distance):
+                self.assertEqual(deep._continuation_temperature(
+                    frontier(temperature=-12., depth=99), depth=distance), (expected, False))
 
         soft_win, soft_win_blocked = deep._continuation_temperature(frontier(state=2), depth=4)
         soft_lose, soft_lose_blocked = deep._continuation_temperature(frontier(state=-2), depth=4)
@@ -396,7 +400,7 @@ class SearchCacheTest(unittest.TestCase):
         deep = engine.deep_search
         deep.T0 = 4.
         # 合成硬败树需真实走到对方终局；固定每手3温度，不依赖空盘棋型分。
-        deep._pattern_temperature_weight = lambda *args: 100.
+        deep._dt = lambda w: 3.
         board = empty_board()
         roots = {(7, 7): 100., (7, 9): 100.}
         calls = []

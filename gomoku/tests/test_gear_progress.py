@@ -161,19 +161,16 @@ class GearProgressTests(unittest.TestCase):
                     '_position_bits', '_symmetry_mismatches'):
             self.assertEqual(search.__dict__[key], before[key], key)
 
-    def test_all_five_quotas_both_sides(self):
+    def test_all_five_bids_both_sides(self):
         board, search = build([])
-        symmetries = search._board_symmetries(board)
-        reused = dict(prescored={BLACK: {}, WHITE: {}}, symmetries=symmetries,
-                      dedup_cache={})
-        for gear, quota in ORDINARY_GEAR_PROFILE.items():
+        search._write_tactical_state(search.sb, BLACK, 2, 2, 7)
+        search._write_tactical_state(search.sw, WHITE, 8, 8, 7)
+        for gear in range(1, 6):
             search.gear = {BLACK: gear, WHITE: 6-gear}
-            with patch.object(search, '_fallback_by_count', return_value=[]) as fallback, \
-                    patch.object(search, '_board_symmetries', return_value=symmetries):
-                search._ordinary_candidates(board, BLACK, True)
-                fallback.assert_called_with(board, *quota, BLACK, True, **reused)
-                search._ordinary_candidates(board, WHITE, True)
-                fallback.assert_called_with(board, *ORDINARY_GEAR_PROFILE[6-gear], WHITE, True, **reused)
+            for side in (BLACK, WHITE):
+                points = search._ordinary_candidates(board, side, True)
+                self.assertEqual({(r, c): w for r, c, w in points},
+                                 {(2, 2): 14 * (7 + gear), (8, 8): 14 * (13 - gear)})
 
     def test_zero_quota_really_has_no_points(self):
         board, search = build([(6, 6, BLACK), (8, 7, WHITE), (7, 9, BLACK), (9, 8, WHITE)])

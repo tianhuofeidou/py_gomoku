@@ -163,24 +163,43 @@ class AuditSearch(unittest.TestCase):
         self.assertEqual(e._rank_search(b, roots, BLACK, False),
                          fresh._rank_search(fresh_board, roots, BLACK, False))
 
-    def test_root_checks_pending_when_first_batch_all_lose(self):
+    def test_root_keeps_first_batch_with_soft_risk(self):
         moves = 'H8 I9 I11 J9 K9 L8 G9 J8 F8 H10 G11'.split()
         e = Engine()
         b = install(e, [(*point(move), BLACK + i % 2) for i, move in enumerate(moves)])
         self.assertEqual(e.search.tactical_candidates(b, WHITE)[0], 'opp-d33')
-        # 首批 G8/G10/E8 全败，须补查第二批。只在根做全量证明时，
-        # 内部 I8 F10 I7 后不再额外穷举 E11 连冲；其真实反杀另有棋序测试。
+        # 新叫权树里 G8 有下一手失误风险，尚非硬败，不得提前补查。
         for _ in range(2):
             with patch.object(e.search, '_vcf_proof', wraps=e.search._vcf_proof) as proof:
                 r = e.analyze_turn(b, WHITE)['part4_result']
                 proof.assert_called_once_with(b, WHITE)
             states = {(row['r'], row['c']): row['state'] for row in r['ranked']}
-            for label in ('G8', 'G10', 'E8', 'G7'):
-                self.assertEqual(states[point(label)], DeepSearch.STATE_LOSE)
-            for label in ('I8', 'D8'):
-                self.assertEqual(states[point(label)], DeepSearch.STATE_EXISTS_LOSE)
-            self.assertEqual(r['move'], point('I8'))
-            self.assertEqual(r['ranked'][0]['state'], DeepSearch.STATE_EXISTS_LOSE)
+            self.assertEqual(states, {point('G8'): DeepSearch.STATE_EXISTS_LOSE,
+                                      point('G10'): DeepSearch.STATE_LOSE,
+                                      point('E8'): DeepSearch.STATE_LOSE})
+            self.assertEqual(r['move'], point('G8'))
+            node = e.deep_search._tree_root['children'][*point('G8'), WHITE]
+            self.assertTrue(any(g['move_result'] and g['move_result']['state'] == DeepSearch.STATE_LOSE
+                                for child in node['children'].values() for g in child['children'].values()))
+
+    def test_root_checks_pending_when_first_batch_all_lose(self):
+        # 仅控制根候选顺序。前三点均漏堵黑四，第二批 L8 既堵五又成五。
+        e, b = position('H8 I8 J8 K8 L3 A1', 'G8 L4 L5 L6 L7')
+        snapshot = deepcopy(b)
+        original = e.search.tactical_candidates
+
+        def ordered(board, player, *, root=False):
+            if player == WHITE and board == snapshot:
+                return 'opp-vcf', {point(k): 100. for k in ('A2', 'B1', 'C4', 'L8')}
+            return original(board, player)
+
+        with patch.object(e.search, 'tactical_candidates', new=ordered):
+            for _ in range(2):
+                r = e.analyze_turn(b, WHITE)['part4_result']
+                states = {(row['r'], row['c']): row['state'] for row in r['ranked']}
+                self.assertEqual(states, {point('A2'): -1, point('B1'): -1,
+                                          point('C4'): -1, point('L8'): 1})
+                self.assertEqual(r['move'], point('L8'))
 
     def test_text_trace_and_offline_recorder_use_first_tactical_batch(self):
         e, b = position('H8 J8 H6 J6', 'A1 C2 E3 G4')

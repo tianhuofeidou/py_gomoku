@@ -67,7 +67,9 @@ def pair_proposals(case, initial, base, margin=.08, iterations=24):
                 step *= 2.56 / relative_max
             trial = _project(params, {k:params[k]+step*d*base[k]
                                      for k,d in zip(T.LEAF_KEYS,direction)}, base)
-            if max(abs(trial[k]-params[k])/abs(base[k]) for k in T.LEAF_KEYS) < 1e-10:
+            # 零基准叶子由投影固定为零，不参与相对变化量计算。
+            if max((abs(trial[k]-params[k])/abs(base[k]) for k in T.LEAF_KEYS
+                    if base[k] != 0), default=0.) < 1e-10:
                 break
             params = trial
 

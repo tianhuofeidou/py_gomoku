@@ -11,6 +11,24 @@ from gomoku.core.search import Search
 from gomoku.core.utils import BLACK, WHITE, EMPTY, SIZE, DIRECTIONS, empty_board
 
 
+def trial_source(search, board, r, c, side, axis, level):
+    """独立按旧叶评逐子试删，不使用来源位图或窗口表。"""
+    if level not in (2, 3):
+        return 0
+    dr, dc = DIRECTIONS[axis]
+    work = [row[:] for row in board]
+    work[r][c] = side
+    source = 0
+    for step in (-4, -3, -2, -1, 1, 2, 3, 4):
+        i, j = r + step * dr, c + step * dc
+        if 0 <= i < SIZE and 0 <= j < SIZE and work[i][j] == side:
+            work[i][j] = EMPTY
+            if search._direction_level(work, r, c, side, dr, dc) != level:
+                source |= 1 << (i * SIZE + j)
+            work[i][j] = side
+    return source
+
+
 class FullDirectionSearch(Search):
     """优化前的更新方式：棋段区内每点、每方完整扫描四方向，不读方向缓存。"""
 
@@ -20,14 +38,17 @@ class FullDirectionSearch(Search):
             for rr, cc in region:
                 if board[rr][cc] == EMPTY:
                     for axis, (dr, dc) in enumerate(DIRECTIONS):
-                        self._write_state(self._direction_levels[side], rr * SIZE + cc, axis,
-                                          self._direction_level(board, rr, cc, side, dr, dc), journal)
+                        lv = self._direction_level(board, rr, cc, side, dr, dc)
+                        index = rr * SIZE + cc
+                        self._write_state(self._direction_levels[side], index, axis, lv, journal)
+                        self._write_state(self._direction_sources[side], index, axis,
+                                          trial_source(self, board, rr, cc, side, axis, lv), journal)
                 value = self._eval(board, rr, cc, side) if board[rr][cc] == EMPTY else 17
                 self._write_tactical_state(state, side, rr, cc, value, journal)
 
 
 def snapshot(search, board):
-    return copy.deepcopy((board, search.sb, search.sw, search._direction_levels,
+    return copy.deepcopy((board, search.sb, search.sw, search._direction_levels, search._direction_sources,
                           search.gear, search.gear_progress, search._gear_active))
 
 
@@ -52,6 +73,10 @@ class DirectionCacheTest(unittest.TestCase):
                     self.assertEqual(search._direction_levels[player][index],
                                      reference._direction_levels[player][index],
                                      (r, c, player))
+                    expected = [trial_source(search, board, r, c, player, axis, level)
+                                for axis, level in enumerate(reference._direction_levels[player][index])]
+                    self.assertEqual(search._direction_sources[player][index], expected)
+                    self.assertEqual(reference._direction_sources[player][index], expected)
 
     def test_random_moves_match_full_direction_updates(self):
         rng = random.Random(20261019)
@@ -71,6 +96,26 @@ class DirectionCacheTest(unittest.TestCase):
                 self.assertEqual(search._gear_active, reference._gear_active)
                 if turn % 10 == 0:
                     self.assert_full_rebuild_matches(search, board)
+
+    def test_same_live_three_changes_source_and_rolls_back(self):
+        # H8 假设落子。F8、I8 支撑跳三，加入 K8 后两条跳三只共享 I8。
+        for side in (BLACK, WHITE):
+            search = Search(PatternAnalyzer())
+            board = empty_board()
+            play(search, board, [(7, c, side) for c in (5, 8)])
+            index = 7 * SIZE + 7
+            before = snapshot(search, board)
+            self.assertEqual(search._direction_levels[side][index][0], 3)
+            self.assertEqual(search._direction_sources[side][index][0],
+                             (1 << (index-2)) | (1 << (index+1)))
+            journal = {}
+            board[7][10] = side
+            search.on_move(board, 7, 10, side, journal=journal, record_history=False)
+            self.assertEqual(search._direction_levels[side][index][0], 3)
+            self.assertEqual(search._direction_sources[side][index][0], 1 << (index+1))
+            search.restore(journal)
+            board[7][10] = EMPTY
+            self.assertEqual(snapshot(search, board), before)
 
     def test_only_affected_direction_is_scanned(self):
         search = Search(PatternAnalyzer())

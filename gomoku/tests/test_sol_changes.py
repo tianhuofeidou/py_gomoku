@@ -8,15 +8,17 @@ from gomoku.core.utils import BLACK, WHITE, empty_board
 
 
 class SolChangeTests(unittest.TestCase):
-    def test_ordinary_cost_uses_larger_raw_subclass_score_for_both_sides(self):
-        deep = Engine().deep_search
-        for black, white, expected in ((11, 17, 50.), (17, 11, 50.),
-                                       (17, 17, 0.), (9, 10, 200/260*100)):
-            deep.search.sb[7][7] = black
-            deep.search.sw[7][7] = white
-            with self.subTest(black=black, white=white):
-                self.assertAlmostEqual(deep._pattern_temperature_weight(BLACK, 7, 7), expected)
-                self.assertAlmostEqual(deep._pattern_temperature_weight(WHITE, 7, 7), expected)
+    def test_ordinary_cost_uses_both_sides_bid(self):
+        for black, white, expected in ((11, 17, 140.), (17, 11, 140.),
+                                       (16, 17, 1.), (9, 10, 430.)):
+            deep = Engine().deep_search
+            s = deep.search
+            board = empty_board()
+            s._write_tactical_state(s.sb, BLACK, 7, 7, black)
+            s._write_tactical_state(s.sw, WHITE, 7, 7, white)
+            for side in (BLACK, WHITE):
+                self.assertEqual(s._ordinary_candidates(board, side, True), [(7, 7, expected)])
+                self.assertAlmostEqual(deep._dt(expected), 3 + 200/(1+(expected/150)**2))
 
     def test_reroot_scales_all_descendant_edge_weights_by_old_root_weight(self):
         deep = Engine().deep_search
