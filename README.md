@@ -1,37 +1,144 @@
-# 棋逢小鲸
+<div align="center">
 
-当前源码版本：**v2.0.0**。棋逢小鲸是 15×15、黑方先行的自由五子棋项目。v2.0.0 将 C++20 原生核心用于桌面与 Android 正式客户端，同时保留 Python 引擎和旧 Tkinter 界面作为源码中的参考与本地调试入口。
+<img src="assets/mascot/whale_idle.png" alt="棋逢小鲸" width="148" />
 
-## v2.0.0
+# 棋逢小鲸 · Gomoku
 
-- C++20 原生核心引擎接入桌面、Android 服务与协议层。全量 11 个单元测试、协议测试及差分验证通过。Python 引擎和旧 Tkinter 调试界面继续保留在源码中。
-- 全新 Tauri v2 独立桌面端提供暖米白与深色双主题、棋谱记录和复盘、小鲸悬浮桌宠与 6 种状态立绘、AI 辅助落子分析及参考胜率，并包含 5 档好感系统和主动悔棋、认输、求和交互。
-- Android 移除 Chaquopy 和内嵌 Python，改用纯 C++ JNI。APK 体积从约 69 MB 大幅缩小，并同步桌面端 UI、小鲸桌宠、复盘与 AI 辅助能力。
+**纯算法驱动的 C++20 五子棋 AI × 会撒娇、会悔棋的互动桌宠**
 
-## 项目结构
+*核心算法由作者独立构思与设计，程序工程及跨平台实现由作者与大语言模型协作完成。*
 
-| 目录 | 内容 |
-| --- | --- |
-| `engine/`、`protocol/`、`tests/` | C++20 核心、协议/服务桥接与单元、协议及差分测试 |
-| `desktop-app/` | Tauri v2 + Rust 桌面端、Web 前端与打包配置 |
-| `android/` | Kotlin、Jetpack Compose 与 C++ JNI Android 客户端 |
-| `gomoku/` | 保留的 Python 引擎、测试及本地工具 |
-| `docs/` | 使用说明、算法参考与版本记录 |
-| `.github/workflows/` | Python/C++/桌面前端 CI、三端构建与 tag 发布工作流 |
+![Version](https://img.shields.io/badge/version-v2.0.0-704A2A?style=flat-square)
+![Engine](https://img.shields.io/badge/Engine-C%2B%2B20-00599C?style=flat-square)
+![Desktop](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB?style=flat-square)
+![Android](https://img.shields.io/badge/Android-Kotlin%20%2B%20C%2B%2B%20JNI-3DDC84?style=flat-square)
+![Rule](https://img.shields.io/badge/Rule-15%C3%9715%20%E6%97%A0%E7%A6%81%E6%89%8B-D5B378?style=flat-square)
 
-## 构建
+[前往 Releases](https://github.com/tianhuofeidou/py_gomoku/releases) · [核心亮点](#核心亮点) · [小鲸互动桌宠](#小鲸互动桌宠) · [下载与上手](#下载与上手) · [从源码构建](#从源码构建)
 
-桌面 Tauri 构建需安装 Node.js、Rust 工具链与 CMake。CI 和发布工作流先用 CMake Release 构建 `gomoku-service`，再按 Tauri sidecar 命名放入 `desktop-app/src-tauri/binaries/`，由 Tauri v2 构建 Windows 安装包或 macOS 应用包。
+</div>
 
-Android 使用 Gradle、Android SDK、NDK `28.2.13676358` 和 CMake `3.22.1` 构建 JNI APK，不运行 Chaquopy 或 Python。具体离线构建入口见 [Android 说明](android/README.md)。
+---
 
-Python 旧入口仅用于源码调试：
+## 项目简介
 
-```powershell
-D:\python3.14\python.exe play.py
-D:\python3.14\python.exe -m unittest discover -s gomoku/tests -v
+**棋逢小鲸** 是一款完全离线运行的 **15×15 无禁手（黑方先行）五子棋** 对弈软件。
+
+你的对手是一只名叫 **「小鲸」** 的互动桌宠。她会认真思考每一步棋，也会因为走错棋向你撒娇悔棋，陷入绝境时主动认输，甚至在势均力敌时向你提出和棋。
+
+她的棋力完全来自作者原创设计的纯算法搜索引擎，无需神经网络、模型文件或云端服务；在 **v2.0.0** 中已全面迁移至 **C++20 原生内核**，并提供 **Tauri v2 独立桌面端** 与 **纯 C++ JNI Android 客户端**。
+
+---
+
+## 核心亮点
+
+### 1. C++20 纯算法引擎
+棋逢小鲸采用作者原创设计的纯算法搜索体系，无需神经网络、模型权重或云端推理。
+
+核心机制包括增量棋型分析、动态攻防档位、候选叫权、温度驱动搜索、五态胜负判定、跨回合续推及 VCF 续冲解杀，并支持根节点临时禁着重搜与标准 Gomocup / Piskvork 对战协议（`pbrain-gomoku`）。
+
+> 说明：引擎中的必胜与必败仅代表当前有限搜索树能够支持的结论，不构成全盘穷举证明。  
+> 📖 算法设计文档正在整理中，完成后将直接放在仓库根目录。
+
+### 2. 清爽对弈体验与 AI 军师
+- **双主题极简棋盘**：暖米白日间配色 + 深色护眼模式，无多余调试杂项干扰；默认最新落子红点提示，可在设置中自由切换显示手数。
+- **防误触开局设计**：底部正中设 **「开始」** 按钮，开局前可在状态卡一键切换 **`执黑 / 执白`** 与 **`人机 / 人人`**，执白时点击「开始」后小鲸才会落第一手。
+- **AI 军师辅助**：右键小鲸（Android 端长按/菜单）展开辅助面板，可查看 **AI 推荐落子坐标、局面参考分、黑白局势优势条**，并支持一键采纳落子，人机切磋或人人摆棋复盘都顺手。
+- **完整棋谱记忆与复盘**：每局自动存档，进入 **「记忆」** 可查看人机胜负平统计、小鲸好感等级，并点开任意历史对局进行进度滑块 / 逐手回放与复盘 AI 分析。
+
+---
+
+## 小鲸互动桌宠
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center"><img src="assets/mascot/whale_idle.png" width="84" /><br /><sub>常态</sub></td>
+    <td align="center"><img src="assets/mascot/whale_think.png" width="84" /><br /><sub>深思</sub></td>
+    <td align="center"><img src="assets/mascot/whale_smug.png" width="84" /><br /><sub>得意</sub></td>
+    <td align="center"><img src="assets/mascot/whale_panic.png" width="84" /><br /><sub>慌张</sub></td>
+    <td align="center"><img src="assets/mascot/whale_dizzy.png" width="84" /><br /><sub>转晕</sub></td>
+    <td align="center"><img src="assets/mascot/whale_peek.png" width="60" /><br /><sub>贴边探头</sub></td>
+  </tr>
+</table>
+</div>
+
+- **自由拖拽与互动反馈**：拖动小鲸带有流畅的弹簧钟摆动画；拖到窗口左右边缘松手会自动吸附切换为**扒墙探头**形态，拖离即切回站立；来回快速晃动会触发**蚊香眼**晕乎表情。
+- **左键戳 / 右键开辅助**：左键轻戳触发 Q 弹动画与傲娇吐槽（连戳会生气），右键调出 AI 军师面板（人机对弈时找小鲸帮着打自己还会被她调侃）。
+- **5 档好感度与主动交互**：从 `Lv.1 陌生对手` 逐步培养至 `Lv.5 棋逢知己`（每日加分上限 +10，按本机 00:00 刷新）：
+  - 好感越高，每局允许玩家悔棋次数越多、对玩家求和的容忍度越高（前 10 手禁和，第 11 手起结合五态判定）；
+  - 小鲸会按当前局势与好感等级的性格概率，**主动弹出卡片请求悔棋**（同意后走根节点临时禁着重搜）、**绝境主动认输**或 **40 手僵持后主动求和**；
+  - 内置 **300+ 条** 分好感、分时段、跨局防重台词，覆盖每日问候、连胜/连败开场、局势逆转、递进吐槽、复盘与主动交互。
+
+---
+
+## 下载与上手
+
+前往 [GitHub Releases](https://github.com/tianhuofeidou/py_gomoku/releases) 获取对应平台安装包：
+
+| 平台 | 架构 / 产物说明 | 备注 |
+| :--- | :--- | :--- |
+| **Windows** | x64 · Tauri v2 独立桌面版 | 内置 C++20 `gomoku-service`，开箱即用 |
+| **macOS** | Apple Silicon · Tauri v2 桌面应用包 | 内置 C++20 原生服务 |
+| **Android** | `arm64-v8a` / `x86_64` · 纯 C++ JNI APK | 已彻底移除 Chaquopy / Python；当前为 debug 签名构建 |
+
+> 建议下载后对照同版本 `SHA256SUMS.txt` 核验文件完整性。
+
+---
+
+## 仓库结构
+
+```text
+.
+├── engine/                 # C++20 核心引擎、开局库数据、JSON 服务与 JNI 桥接
+├── protocol/               # C++20 Gomocup/Piskvork 对战协议（pbrain-gomoku）
+├── tests/                  # C++20 单元测试与协议冒烟测试
+├── desktop-app/            # Tauri v2 + Rust 正式桌面客户端
+├── android/                # Kotlin + Jetpack Compose + C++ JNI Android 客户端
+├── assets/                 # 应用图标与 6 套小鲸定稿立绘
+├── scripts/native/         # 原生编译、打包、协议冒烟与资产校验脚本
+├── .github/workflows/      # CI 自动测试与三端 Release 构建工作流
+└── CMakeLists.txt          # C++20 顶层构建配置
 ```
 
-旧 Tkinter `play.py` 不作为 v2.0.0 桌面 Release 打包入口。正式发布资产由 GitHub Actions 按 `v*` tag 构建并发布，下载后使用同版本 `SHA256SUMS.txt` 校验。Android 当前构建 debug APK，签名验证指 debug 构建签名，不代表配置了 Android release 签名。
+---
 
-候选、搜索、评分与五态判定的 Python 参考设计见 [算法设计文档](docs/算法设计文档.md)，版本功能与验证记录见 [版本更新](docs/版本更新.md)。
+## 从源码构建
+
+### 1. 构建 C++20 原生引擎并运行测试
+
+需要 CMake ≥ 3.20、支持 C++20 的编译器（GCC / Clang / MSVC）及 Python 3（仅用于协议冒烟脚本）：
+
+```bash
+cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release
+cmake --build build/release --parallel
+ctest --test-dir build/release --output-on-failure
+```
+
+构建完成后可得到：
+- `gomoku-service`：桌面端本地 JSON 原生服务
+- `pbrain-gomoku`：Gomocup / Piskvork 标准协议引擎
+
+### 2. 构建 Tauri v2 桌面端（Windows / macOS）
+
+需要 Node.js 22+ 与 Rust 工具链：
+
+1. 先按上方步骤编出 Release 版 `gomoku-service`，并按目标三元组复制到 `desktop-app/src-tauri/binaries/`；
+2. 构建前端与独立桌面 Release：
+
+```bash
+cd desktop-app
+npm ci
+npm run build
+cd src-tauri
+cargo build --release --features custom-protocol
+```
+
+### 3. 构建 Android 纯 C++ JNI 客户端
+
+需要 JDK 17+、Android SDK、NDK `28.2.13676358` 与 CMake `3.22.1`（详见 [android/README.md](android/README.md)）：
+
+```bash
+cd android
+./gradlew :app:assembleDebug
+```
