@@ -87,3 +87,53 @@ gomoku/tests/test_memory_train.py
 # 开发草稿（本地保留，不追踪）
 legacy_pseudocode.py
 
+# 本地 Agent / Codex 数据与实验目录
+.codex/
+.memsearch/
+AppData/
+/cpp/
+gomoku/tools/shape_search_experiment.py
+
+# 原生构建与编译中间产物
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.dylib
+*.pdb
+android/app/.cxx/
+
+# Tauri 正式桌面项目需跟踪 npm 清单
+!desktop-app/package.json
+!desktop-app/package-lock.json
+desktop-app/src-tauri/target/
+desktop-app/src-tauri/binaries/
+desktop-app/src-tauri/gen/
+desktop-app/src/whale_front.png
+desktop-app/src/whale_side.png
+assets/mascot/whale_front.png
+assets/mascot/whale_side.png
+
+# 仅本地保留的研发环境、旧 Python 引擎与内部文档（不提交至公开正式仓库）
+/gomoku/
+/desktop/
+/tools/
+/docs/
+/play.py
+/play_cli.py
+/pbrain.py
+/AGENTS.md
+/scripts/*.py
+/scripts/native/package_desktop.py
+/scripts/native/run_regression.py
+/engine/tools/generate_book_data.py
+/tests/differential/
+/android/app/src/main/python/
+8.3-攻防档位复用战术位图任务书.md
+五子棋引擎改进待办.md
+Codex节约Token规范.md
+五子棋算法思路交接.md
+

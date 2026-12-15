@@ -2,32 +2,38 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
-  python-tests:
-    name: Python regression
+  native-tests:
+    name: C++20 native engine
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - name: Run unittest discovery
-        run: python -m unittest discover -s gomoku/tests -v
+      - name: Configure Release build
+        run: cmake -S . -B build/ci -DCMAKE_BUILD_TYPE=Release -DGOMOKU_PYTHON="$(command -v python)"
+      - name: Build native targets
+        run: cmake --build build/ci --config Release --parallel 2
+      - name: Run C++ CTest suite
+        run: ctest --test-dir build/ci -C Release --output-on-failure
 
-  android-engine-sync:
-    name: Android engine sync check
+  desktop-frontend:
+    name: Tauri desktop frontend
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop-app
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: '3.14'
-      - name: Check embedded engine
-        run: python scripts/sync_android_engine.py --check
+          node-version: 22
+      - name: Check frontend syntax and build
+        run: node --check src/main.js && npm run build

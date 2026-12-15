@@ -8,105 +8,101 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
-private val WoodColor = Color(0xFFE0B878)
-private val LineColor = Color(0xFF6D4C2A)
-private val MarkerColor = Color(0xFFFF3D3D)
-
-/**
- * 15×15 棋盘。坐标是零基 (row, col)，点击按最近交叉点取整。
- * 关掉候选日志后，这里只负责棋盘、棋子和最后一手标记。
- */
 @Composable
 fun BoardCanvas(
     board: List<Int>,
-    last: Move?,
+    moves: List<Move>,
+    suggestion: Move?,
     enabled: Boolean,
+    dark: Boolean,
     onTap: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
+    showNumbers: Boolean = false,
 ) {
+    val tap by rememberUpdatedState(onTap)
+    val wood = if (dark) listOf(Color(0xFF634E38), Color(0xFF53402C))
+        else listOf(Color(0xFFDFC18B), Color(0xFFD5B378))
+    val line = if (dark) Color(0xFFE1C79D) else Color(0xFF6E5535)
     Box(
         modifier = modifier
             .aspectRatio(1f)
             .clip(RoundedCornerShape(12.dp))
-            .background(WoodColor)
-            .then(
-                if (enabled) {
-                    Modifier.pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            val cell = size.width / 15f
-                            if (cell > 0f) {
-                                val pad = cell / 2f
-                                val c = ((offset.x - pad) / cell).roundToInt().coerceIn(0, 14)
-                                val r = ((offset.y - pad) / cell).roundToInt().coerceIn(0, 14)
-                                onTap(r, c)
-                            }
-                        }
-                    }
-                } else {
-                    Modifier
+            .background(Brush.linearGradient(wood))
+            .then(if (enabled) Modifier.pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val cell = size.width / 15f
+                    val pad = cell / 2f
+                    val c = ((offset.x - pad) / cell).roundToInt().coerceIn(0, 14)
+                    val r = ((offset.y - pad) / cell).roundToInt().coerceIn(0, 14)
+                    tap(r, c)
                 }
-            )
+            } else Modifier)
     ) {
         Canvas(Modifier.fillMaxSize()) {
             val cell = size.width / 15f
             val pad = cell / 2f
             val right = size.width - pad
             val bottom = size.height - pad
-
             for (i in 0 until 15) {
                 val p = pad + i * cell
-                val stroke = if (i == 0 || i == 14) 2.5f else 1.2f
-                drawLine(LineColor, Offset(pad, p), Offset(right, p), strokeWidth = stroke)
-                drawLine(LineColor, Offset(p, pad), Offset(p, bottom), strokeWidth = stroke)
+                drawLine(line.copy(alpha = .76f), Offset(pad, p), Offset(right, p), if (i == 0 || i == 14) 2.4f else 1.25f)
+                drawLine(line.copy(alpha = .76f), Offset(p, pad), Offset(p, bottom), if (i == 0 || i == 14) 2.4f else 1.25f)
             }
-
-            val stars = listOf(3 to 3, 3 to 11, 11 to 3, 11 to 11, 7 to 7)
-            for ((r, c) in stars) {
-                drawCircle(
-                    color = LineColor,
-                    radius = cell * 0.09f,
-                    center = Offset(pad + c * cell, pad + r * cell),
-                )
+            for ((r, c) in listOf(3 to 3, 3 to 11, 7 to 7, 11 to 3, 11 to 11)) {
+                drawCircle(line, cell * .075f, Offset(pad + c * cell, pad + r * cell))
             }
-
             for (index in board.indices) {
-                val value = board[index]
-                if (value == 0) continue
+                val stone = board[index]
+                if (stone == 0) continue
                 val r = index / 15
                 val c = index % 15
                 val center = Offset(pad + c * cell, pad + r * cell)
-                val radius = cell * 0.43f
-                if (value == 1) {
-                    val brush = Brush.radialGradient(
-                        colors = listOf(Color(0xFF808080), Color(0xFF161616), Color(0xFF000000)),
-                        center = Offset(center.x - radius * 0.35f, center.y - radius * 0.35f),
-                        radius = radius * 1.6f,
-                    )
-                    drawCircle(brush, radius, center)
+                val radius = cell * .43f
+                drawCircle(Color(0x55000000), radius, center + Offset(cell * .035f, cell * .06f))
+                val colors = if (stone == 1) {
+                    listOf(Color(0xFF777777), Color(0xFF252525), Color(0xFF050505))
                 } else {
-                    val brush = Brush.radialGradient(
-                        colors = listOf(Color.White, Color(0xFFF2F2F2), Color(0xFFBDBDBD)),
-                        center = Offset(center.x - radius * 0.35f, center.y - radius * 0.35f),
-                        radius = radius * 1.6f,
+                    listOf(Color.White, Color(0xFFF1EEE8), Color(0xFFB9B5AE))
+                }
+                drawCircle(Brush.radialGradient(colors, center - Offset(radius * .3f, radius * .35f), radius * 1.55f), radius, center)
+                if (stone == 2) drawCircle(Color(0x553B342A), radius, center, style = Stroke(cell * .025f))
+                val moveNumber = moves.indexOfLast { it.r == r && it.c == c } + 1
+                if (showNumbers && moveNumber > 0) {
+                    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        color = if (stone == 1) android.graphics.Color.WHITE else android.graphics.Color.rgb(48, 41, 32)
+                        textAlign = android.graphics.Paint.Align.CENTER
+                        textSize = cell * if (moveNumber > 99) .24f else .28f
+                        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                    }
+                    drawContext.canvas.nativeCanvas.drawText(
+                        moveNumber.toString(), center.x, center.y - (paint.ascent() + paint.descent()) / 2f, paint,
                     )
-                    drawCircle(brush, radius, center)
-                    drawCircle(Color(0x33000000), radius, center, style = Stroke(width = 1.5f))
+                } else if (moveNumber > 0 && moveNumber == moves.size) {
+                    drawCircle(Color(0xFFE85C41), cell * .105f, center)
                 }
             }
-
-            if (last != null) {
-                val center = Offset(pad + last.c * cell, pad + last.r * cell)
-                drawCircle(MarkerColor, cell * 0.11f, center)
+            if (suggestion != null && suggestion.r in 0..14 && suggestion.c in 0..14) {
+                val center = Offset(pad + suggestion.c * cell, pad + suggestion.r * cell)
+                val highlight = Color(0xE0E85C41)
+                drawCircle(highlight, cell * .40f, center, style = Stroke(
+                    width = cell * .075f,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(cell * .18f, cell * .10f)),
+                ))
+                drawCircle(highlight, cell * .11f, center)
             }
         }
     }

@@ -1,34 +1,37 @@
 package com.example.gomoku
 
-import org.json.JSONArray
-import org.json.JSONObject
-
 data class Move(val r: Int, val c: Int, val player: Int)
 
 data class GameUiState(
-    val board: List<Int> = List(225) { 0 },
     val moves: List<Move> = emptyList(),
-    val moveCount: Int = 0,
     val current: Int = 1,
     val human: Int = 1,
+    val mode: String = "ai",
     val winner: Int? = null,
-    val over: Boolean = false,
-    val last: Move? = null,
-    val canUndo: Boolean = false,
-    val turn: String = "human",
-    val result: String? = null,
-    val summary: String = "暂无历史战绩",
-    val thinking: Boolean = false,
-    val thinkingSeconds: Double = 0.0,
-    val lastAiSeconds: Double? = null,
     val busy: Boolean = false,
     val error: String? = null,
+    val suggestion: Move? = null,
+    val evaluation: PositionEvaluation? = null,
+)
+
+val GameUiState.board: List<Int>
+    get() = List(225) { index ->
+        val r = index / 15
+        val c = index % 15
+        moves.lastOrNull { it.r == r && it.c == c }?.player ?: 0
+    }
+
+data class GameRecord(
+    val id: String,
+    val at: Long,
+    val mode: String,
+    val humanPlayer: Int,
+    val winner: Int,
+    val moves: List<Move>,
 )
 
 data class RecentGame(val result: String?, val moves: Int, val at: Long, val humanPlayer: Int)
-
 data class LineInfo(val killType: String, val moves: Int, val at: Long)
-
 data class MemoryUiState(
     val wins: Int = 0,
     val losses: Int = 0,
@@ -41,102 +44,117 @@ data class MemoryUiState(
     val hint: String = "",
 )
 
-fun JSONObject.toGameUiState(): GameUiState {
-    val boardArray = optJSONArray("board")
-    val board = ArrayList<Int>(225)
-    if (boardArray != null) {
-        for (i in 0 until boardArray.length()) {
-            board.add(boardArray.optInt(i, 0))
-        }
+data class ReplayState(
+    val record: GameRecord,
+    val step: Int,
+    val suggestion: Move? = null,
+    val evaluation: PositionEvaluation? = null,
+    val busy: Boolean = false,
+    val error: String? = null,
+) {
+    val visibleMoves: List<Move> get() = record.moves.take(step)
+    val board: List<Int> get() = List(225) { index ->
+        val r = index / 15
+        val c = index % 15
+        visibleMoves.lastOrNull { it.r == r && it.c == c }?.player ?: 0
     }
-    while (board.size < 225) {
-        board.add(0)
-    }
+    val current: Int get() = if (step % 2 == 0) 1 else 2
+}
 
-    val movesArray = optJSONArray("moves")
-    val moves = ArrayList<Move>()
-    if (movesArray != null) {
-        for (i in 0 until movesArray.length()) {
-            val m = movesArray.optJSONObject(i) ?: continue
-            moves.add(Move(m.optInt("r"), m.optInt("c"), m.optInt("player")))
-        }
-    }
+val Move.coord: String get() = "${'A' + c}${15 - r}"
 
-    val lastObj = optJSONObject("last")
-    val last = if (lastObj != null) {
-        Move(lastObj.optInt("r"), lastObj.optInt("c"), lastObj.optInt("player"))
-    } else {
-        null
-    }
+data class GamePreferences(
+    val dark: Boolean = false,
+    val showNumbers: Boolean = false,
+    val showPet: Boolean = true,
+    val banter: Boolean = true,
+)
 
-    return GameUiState(
-        board = board,
-        moves = moves,
-        moveCount = optInt("moveCount", moves.size),
-        current = optInt("current", 1),
-        human = optInt("human", 1),
-        winner = if (isNull("winner")) null else optInt("winner"),
-        over = optBoolean("over", false),
-        last = last,
-        canUndo = optBoolean("canUndo", false),
-        turn = optString("turn", "human"),
-        result = if (isNull("result")) null else optString("result"),
-        summary = optString("summary", ""),
+data class PositionEvaluation(
+    val move: Move?,
+    val blackScore: Int,
+    val blackWinRate: Int,
+    val aiAdvantage: Int,
+    val aiState: Int,
+    val hasValidScore: Boolean,
+    val allCandidatesChecked: Boolean,
+    val allCandidatesLosing: Boolean,
+    val hasOtherNonLosingCandidate: Boolean,
+    val noAlternative: Boolean,
+) {
+    val summary: String get() = when {
+        !hasValidScore -> "—"
+        blackScore >= 120 -> "黑方占优 +$blackScore"
+        blackScore <= -120 -> "白方占优 +${-blackScore}"
+        blackScore > 30 -> "黑方略优 +$blackScore"
+        blackScore < -30 -> "白方略优 +${-blackScore}"
+        else -> "局势均衡"
+    }
+}
+
+data class AffinityLevel(
+    val number: Int,
+    val min: Int,
+    val name: String,
+    val maxUndos: Int,
+    val drawThreshold: Int,
+    val undoProbability: Double,
+    val resignProbability: Double,
+    val drawProbability: Double,
+)
+
+internal object XiaojingRules {
+    const val INITIAL_AFFINITY = 12
+    const val DAILY_AFFINITY_CAP = 10
+    const val MIN_DRAW_PLY = 10
+    const val MIN_AI_UNDO_PLY = 10
+    const val MIN_AI_RESIGN_PLY = 10
+    const val MIN_AI_DRAW_PLY = 40
+    const val UNDO_DROP = 500
+    const val UNDO_LOW = -300
+    val DRAW_RANGE = -100..100
+    const val DRAW_STREAK = 3
+    const val UNDO_TEMP_SCALE = 1.5
+    const val DRAW_REWARD_PLY = 20
+    const val SHORT_RESIGN_PLY = 8
+    const val LONG_GAME_PLY = 30
+    const val THINK_DELAY_MS = 260L
+
+    val levels = listOf(
+        AffinityLevel(1, 0, "陌生对手", 2, 100, 0.0, 0.9, 0.2),
+        AffinityLevel(2, 20, "棋盘熟人", 3, 150, 0.1, 0.8, 0.3),
+        AffinityLevel(3, 40, "默契棋友", 5, 200, 0.3, 0.7, 0.5),
+        AffinityLevel(4, 60, "偏心军师", 8, 300, 0.6, 0.5, 0.7),
+        AffinityLevel(5, 80, "棋逢知己", 99, 400, 0.9, 0.3, 0.9),
     )
 }
 
-fun JSONObject.toMemoryUiState(): MemoryUiState {
-    val totals = optJSONObject("totals") ?: JSONObject()
-    val lossObj = optJSONObject("lossByType") ?: JSONObject()
-    val lossList = ArrayList<Pair<String, Int>>()
-    val keys = lossObj.keys()
-    while (keys.hasNext()) {
-        val key = keys.next()
-        lossList.add(key to lossObj.optInt(key, 0))
-    }
-    lossList.sortByDescending { it.second }
+enum class PetMood { IDLE, THINK, SMUG, PANIC, DIZZY }
+enum class PetRequestType { UNDO, DRAW }
 
-    val recentArray = optJSONArray("recent")
-    val recent = ArrayList<RecentGame>()
-    if (recentArray != null) {
-        for (i in 0 until recentArray.length()) {
-            val item = recentArray.optJSONObject(i) ?: continue
-            recent.add(
-                RecentGame(
-                    result = if (item.isNull("result")) null else item.optString("result"),
-                    moves = item.optInt("moves", 0),
-                    at = item.optLong("at", 0L),
-                    humanPlayer = item.optInt("humanPlayer", 1),
-                )
-            )
-        }
-    }
+data class PetRequest(val type: PetRequestType, val evaluation: PositionEvaluation, val text: String)
 
-    fun parseLines(name: String): List<LineInfo> {
-        val array = optJSONArray(name) ?: return emptyList()
-        val out = ArrayList<LineInfo>()
-        for (i in 0 until array.length()) {
-            val item = array.optJSONObject(i) ?: continue
-            out.add(
-                LineInfo(
-                    killType = item.optString("killType", "其他"),
-                    moves = item.optInt("moves", 0),
-                    at = item.optLong("at", 0L),
-                )
-            )
-        }
-        return out
-    }
+data class PetState(
+    val points: Int = XiaojingRules.INITIAL_AFFINITY,
+    val mood: PetMood = PetMood.IDLE,
+    val speech: String = "",
+    val bounce: Int = 0,
+    val pending: PetRequest? = null,
+) {
+    val level: AffinityLevel get() = XiaojingRules.levels.last { points >= it.min }
+}
 
-    return MemoryUiState(
-        wins = totals.optInt("wins", 0),
-        losses = totals.optInt("losses", 0),
-        draws = totals.optInt("draws", 0),
-        lossByType = lossList,
-        aiLossTotal = optInt("aiLossTotal", 0),
-        recent = recent,
-        badLines = parseLines("badLines"),
-        goodLines = parseLines("goodLines"),
-        hint = optString("hint", ""),
+data class GameStats(val wins: Int, val losses: Int, val draws: Int) {
+    val rate: Int get() = (wins + losses + draws).let { total ->
+        if (total == 0) 0 else (wins * 100.0 / total + 0.5).toInt()
+    }
+}
+
+fun List<GameRecord>.gameStats(): GameStats {
+    val games = filter { it.mode == "ai" }
+    return GameStats(
+        wins = games.count { it.winner == it.humanPlayer },
+        losses = games.count { it.winner != 0 && it.winner != it.humanPlayer },
+        draws = games.count { it.winner == 0 },
     )
 }

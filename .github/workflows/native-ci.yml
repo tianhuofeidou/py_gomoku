@@ -1,0 +1,38 @@
+name: Native CI
+
+on:
+  workflow_call:
+  push:
+    branches: [main]
+    paths:
+      - 'CMakeLists.txt'
+      - 'engine/**'
+      - 'protocol/**'
+      - 'tests/**'
+      - '.github/workflows/native-ci.yml'
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'engine/**'
+      - 'protocol/**'
+      - 'tests/**'
+      - '.github/workflows/native-ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    name: C++20 Release and CTest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Configure Release build
+        run: cmake -S . -B build/native-ci -DCMAKE_BUILD_TYPE=Release -DGOMOKU_PYTHON="$(command -v python)"
+      - name: Build native targets
+        run: cmake --build build/native-ci --config Release --parallel 2
+      - name: Run CTest
+        run: ctest --test-dir build/native-ci -C Release --output-on-failure

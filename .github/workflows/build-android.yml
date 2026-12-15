@@ -1,4 +1,4 @@
-name: Build Android debug APK
+name: Build Android JNI APK
 
 on:
   workflow_call:
@@ -12,104 +12,45 @@ on:
       version_code:
         required: true
         type: string
-  workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - 'android/**'
-      - 'gomoku/**'
-      - 'scripts/sync_android_engine.py'
-      - '.github/workflows/build-android.yml'
-  pull_request:
-    paths:
-      - 'android/**'
-      - 'gomoku/**'
-      - 'scripts/sync_android_engine.py'
-      - '.github/workflows/build-android.yml'
 
 permissions:
   contents: read
 
 jobs:
-  build-debug-apk:
-    name: Android debug APK
-    runs-on: windows-latest
+  build-android:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
-
-      - uses: actions/setup-python@v5
-        id: python
-        with:
-          python-version: '3.14'
-
+          ref: ${{ inputs.release_tag }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platforms;android-36 build-tools;36.0.0 platform-tools'
-          accept-android-sdk-licenses: 'true'
-
-      - name: Check embedded engine sync
-        shell: pwsh
-        run: |
-          $output = & python scripts\sync_android_engine.py --check 2>&1 | Out-String
-          $code = $LASTEXITCODE
-          Write-Output $output
-          if ($code -ne 0) {
-            $annotation = $output -replace "`r?`n", "%0A"
-            Write-Output "::error::$annotation"
-            exit $code
-          }
-
-      - name: Build debug APK
-        shell: pwsh
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK and CMake
+        run: sdkmanager "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
+      - name: Build debug APK with C++ JNI
         working-directory: android
         env:
-          CHAQUOPY_BUILD_PYTHON: ${{ steps.python.outputs.python-path }}
           APP_VERSION: ${{ inputs.version }}
           APP_VERSION_CODE: ${{ inputs.version_code }}
-        run: |
-          $gradleArgs = @(':app:assembleDebug', '--no-configuration-cache', '--no-daemon')
-          if ($env:APP_VERSION) { $gradleArgs += "-PversionName=$env:APP_VERSION" }
-          if ($env:APP_VERSION_CODE) { $gradleArgs += "-PversionCode=$env:APP_VERSION_CODE" }
-          $output = & .\gradlew.bat @gradleArgs 2>&1 | Out-String
-          $code = $LASTEXITCODE
-          Write-Output $output
-          if ($code -ne 0) {
-            $tail = ($output -split "`r?`n" | Select-Object -Last 120) -join "`n"
-            $annotation = $tail -replace "`r?`n", "%0A"
-            if ($annotation.Length -gt 60000) { $annotation = $annotation.Substring($annotation.Length - 60000) }
-            Write-Output "::error::$annotation"
-            exit $code
-          }
-
-      - name: Verify APK metadata
-        shell: pwsh
+        run: bash ./gradlew --no-daemon --max-workers=2 -PversionName="$APP_VERSION" -PversionCode="$APP_VERSION_CODE" assembleDebug
+      - name: Verify APK signature and metadata
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          $apk = "android\app\build\outputs\apk\debug\app-debug.apk"
-          if (-not (Test-Path $apk)) { throw "APK not found: $apk" }
-          $aapt2 = Join-Path $env:ANDROID_HOME "build-tools\36.0.0\aapt2.exe"
-          & $aapt2 dump badging $apk | Select-String -Pattern "package:|native-code"
-          $hash = (Get-FileHash -Algorithm SHA256 $apk).Hash
-          Write-Output "SHA256=$hash"
-          $outDir = "android\build\release-assets"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $outName = if ($env:RELEASE_TAG) { "Gomoku-QifengXiaojing-$env:RELEASE_TAG-debug.apk" } else { "app-debug.apk" }
-          Copy-Item $apk (Join-Path $outDir $outName) -Force
-          $hash2 = (Get-FileHash -Algorithm SHA256 (Join-Path $outDir $outName)).Hash
-          Write-Output "RELEASE_ASSET=$outName SHA256=$hash2"
-
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          test -f "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$apk" | tee apk-badging.txt
+          grep -q "versionName='${{ inputs.version }}'" apk-badging.txt
+          grep -q "versionCode='${{ inputs.version_code }}'" apk-badging.txt
+          mkdir -p release-assets
+          cp "$apk" "release-assets/Gomoku-QifengXiaojing-${RELEASE_TAG}-debug.apk"
       - uses: actions/upload-artifact@v4
         with:
-          name: android-debug-apk
-          path: android/build/release-assets/*.apk
+          name: android-jni-apk
+          path: release-assets/*.apk
           if-no-files-found: error

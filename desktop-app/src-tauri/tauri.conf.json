@@ -1,0 +1,32 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "棋逢小鲸",
+  "version": "2.0.0",
+  "identifier": "cn.qifengxiaojing.gomoku",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "棋逢小鲸",
+        "width": 1180,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 720,
+        "decorations": true,
+        "resizable": true
+      }
+    ],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["msi", "nsis"],
+    "externalBin": ["binaries/gomoku-service"]
+  }
+}
