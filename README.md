@@ -20,6 +20,29 @@
 
 ---
 
+## 界面预览
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-light.png" alt="桌面端日间模式与小鲸 AI 辅助" /><br />
+      <sub>桌面端 · 暖米白日间模式 + 小鲸 AI 军师辅助</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-dark.png" alt="桌面端深色模式" /><br />
+      <sub>桌面端 · 深色护眼模式</sub>
+    </td>
+  </tr>
+</table>
+<p>
+  <img src="assets/screenshots/android-play.png" alt="Android 纯 C++ JNI 实机界面" width="260" /><br />
+  <sub>Android 客户端 · 纯 C++ JNI 原生对弈与小鲸贴边探头</sub>
+</p>
+</div>
+
+---
+
 ## 项目简介
 
 **棋逢小鲸** 是一款完全离线运行的 **15×15 无禁手（黑方先行）五子棋** 对弈软件。
