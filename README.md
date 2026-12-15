@@ -13,8 +13,9 @@
 ![Desktop](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB?style=flat-square)
 ![Android](https://img.shields.io/badge/Android-Kotlin%20%2B%20C%2B%2B%20JNI-3DDC84?style=flat-square)
 ![Rule](https://img.shields.io/badge/Rule-15%C3%9715%20%E6%97%A0%E7%A6%81%E6%89%8B-D5B378?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)
 
-[前往 Releases](https://github.com/tianhuofeidou/py_gomoku/releases) · [核心亮点](#核心亮点) · [小鲸互动桌宠](#小鲸互动桌宠) · [下载与上手](#下载与上手) · [从源码构建](#从源码构建)
+[前往 Releases](https://github.com/tianhuofeidou/qifeng-xiaojing/releases) · [核心亮点](#核心亮点) · [小鲸互动桌宠](#小鲸互动桌宠) · [下载与上手](#下载与上手) · [从源码构建](#从源码构建)
 
 </div>
 
@@ -97,7 +98,7 @@
 
 ## 下载与上手
 
-前往 [GitHub Releases](https://github.com/tianhuofeidou/py_gomoku/releases) 获取对应平台安装包：
+前往 [GitHub Releases](https://github.com/tianhuofeidou/qifeng-xiaojing/releases) 获取对应平台安装包：
 
 | 平台 | 架构 / 产物说明 | 备注 |
 | :--- | :--- | :--- |
@@ -166,3 +167,9 @@ cargo build --release --features custom-protocol
 cd android
 ./gradlew :app:assembleDebug
 ```
+
+---
+
+## 开源协议
+
+本项目采用 [MIT License](LICENSE) 开源协议。Copyright © 2026 `tianhuofeidou`。

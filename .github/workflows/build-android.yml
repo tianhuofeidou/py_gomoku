@@ -27,15 +27,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Install Android NDK and CMake
-        run: sdkmanager "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
+        run: |
+          set -euo pipefail
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses > /dev/null || true
+          "$sdkmanager" "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-36" "build-tools;36.0.0"
       - name: Build debug APK with C++ JNI
         working-directory: android
         env:
           APP_VERSION: ${{ inputs.version }}
           APP_VERSION_CODE: ${{ inputs.version_code }}
-        run: bash ./gradlew --no-daemon --max-workers=2 -PversionName="$APP_VERSION" -PversionCode="$APP_VERSION_CODE" assembleDebug
+        run: |
+          set -euo pipefail
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
+          ./gradlew --no-daemon --max-workers=2 -PversionName="$APP_VERSION" -PversionCode="$APP_VERSION_CODE" assembleDebug
       - name: Verify APK signature and metadata
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}
