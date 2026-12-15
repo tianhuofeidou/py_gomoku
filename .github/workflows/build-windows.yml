@@ -38,7 +38,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: desktop-app
-          args: --target x86_64-pc-windows-msvc --features custom-protocol
+          args: --target x86_64-pc-windows-msvc --features custom-protocol --bundles nsis
       - name: Collect Windows bundles
         shell: pwsh
         env:
@@ -48,8 +48,8 @@ jobs:
           $bundle = 'desktop-app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle'
           $out = 'release-assets'
           New-Item -ItemType Directory -Force $out | Out-Null
-          Get-ChildItem -Path "$bundle/msi/*.msi", "$bundle/nsis/*.exe" | ForEach-Object {
-            Copy-Item $_.FullName "$out/Gomoku-QifengXiaojing-$version-win64-$($_.Name)"
+          Get-ChildItem -Path "$bundle/nsis/*.exe" | ForEach-Object {
+            Copy-Item $_.FullName "$out/Gomoku-QifengXiaojing-$version-win64-setup.exe"
           }
           if (-not (Get-ChildItem $out -File)) { throw 'Tauri bundles were not found' }
       - uses: actions/upload-artifact@v4
