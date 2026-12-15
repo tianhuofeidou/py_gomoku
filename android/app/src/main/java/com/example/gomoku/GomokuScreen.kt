@@ -119,11 +119,18 @@ internal fun WarmCard(modifier: Modifier = Modifier, content: @Composable Column
 }
 
 @Composable
-private fun Pill(label: String, gold: Boolean = false) {
+private fun Pill(label: String, gold: Boolean = false, onClick: (() -> Unit)? = null) {
     val colors = MaterialTheme.colorScheme
-    Surface(shape = RoundedCornerShape(50), color = if (gold) colors.tertiaryContainer else colors.background,
-        contentColor = if (gold) colors.onTertiaryContainer else colors.onSurface) {
-        Text(label, Modifier.padding(horizontal = 10.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium)
+    val bg = if (gold) colors.tertiaryContainer else colors.background
+    val fg = if (gold) colors.onTertiaryContainer else colors.onSurface
+    if (onClick != null) {
+        Surface(onClick = onClick, shape = RoundedCornerShape(50), color = bg, contentColor = fg) {
+            Text(label, Modifier.padding(horizontal = 10.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium)
+        }
+    } else {
+        Surface(shape = RoundedCornerShape(50), color = bg, contentColor = fg) {
+            Text(label, Modifier.padding(horizontal = 10.dp, vertical = 5.dp), style = MaterialTheme.typography.labelMedium)
+        }
     }
 }
 
@@ -138,6 +145,7 @@ private fun ColumnScope.GameContent(
         game.winner == 0 -> "和棋"
         game.winner != null && game.mode == "ai" -> if (game.winner == game.human) "你赢了" else "小鲸获胜"
         game.winner != null -> "${side(game.winner)}方获胜"
+        !game.started -> "点击下方「开始」开局"
         pet.pending != null -> "等待你回应小鲸"
         game.busy -> if (game.mode == "ai" && game.current != game.human) "小鲸正在思考…" else "处理中…"
         game.mode == "ai" && game.current != game.human -> "轮到小鲸"
@@ -151,12 +159,17 @@ private fun ColumnScope.GameContent(
                     style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(status, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall)
             }
-            Pill(if (game.mode == "ai") "你执${side(game.human)}" else "${side(game.current)}方落子")
-            Pill(if (game.mode == "ai") "人机对弈" else "人人对弈", gold = true)
+            if (game.mode == "ai") {
+                Pill("你执${side(game.human)} ⇄", onClick = if (!game.busy) ({ model.newGame("ai", if (game.human == 1) 2 else 1, silent = true) }) else null)
+            } else {
+                Pill("${side(game.current)}方落子")
+            }
+            Pill(if (game.mode == "ai") "人机对弈 ⇄" else "人人对弈 ⇄", gold = true,
+                onClick = if (!game.busy) ({ model.newGame(if (game.mode == "ai") "local" else "ai", game.human, silent = true) }) else null)
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-        BoardCanvas(game.board, game.moves, game.suggestion, model.canPlay(), preferences.dark, model::place,
+        BoardCanvas(game.board, game.moves, game.suggestion, model.canPlay() || !game.started, preferences.dark, model::place,
             Modifier.size(minOf(maxWidth, maxHeight)), showNumbers = preferences.showNumbers)
     }
     game.error?.let {
@@ -171,9 +184,10 @@ private fun ColumnScope.GameContent(
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Action("悔棋", active, Modifier.weight(1f), model::undo)
         Action("认输", active, Modifier.weight(1f), model::resign)
+        Button({ model.startGame() }, Modifier.weight(1f), enabled = !game.started && !game.busy && game.winner == null,
+            shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(4.dp)) { Text("开始", maxLines = 1) }
         Action("求和", active, Modifier.weight(1f), model::offerDraw)
-        Button({ model.newGame() }, Modifier.weight(1f), enabled = !game.busy,
-            shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(4.dp)) { Text("新局") }
+        Action("新局", !game.busy, Modifier.weight(1f)) { model.newGame() }
     }
 }
 

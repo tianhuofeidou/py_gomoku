@@ -179,10 +179,20 @@ internal fun XiaojingPet(
                     },
             )
             if (pending == null && !dragging) {
-                FilledTonalButton(
-                    onClick = onOpen, modifier = Modifier.align(if (left) Alignment.TopEnd else Alignment.TopStart),
-                    shape = RoundedCornerShape(50), contentPadding = PaddingValues(horizontal = 7.dp),
-                ) { Text("AI 辅助", style = MaterialTheme.typography.labelSmall) }
+                Surface(
+                    onClick = onOpen,
+                    modifier = Modifier.align(Alignment.BottomCenter).offset(y = 14.dp),
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 3.dp,
+                ) {
+                    Text(
+                        "AI 辅助",
+                        Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
         }
     }

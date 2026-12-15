@@ -7,6 +7,7 @@ data class GameUiState(
     val current: Int = 1,
     val human: Int = 1,
     val mode: String = "ai",
+    val started: Boolean = false,
     val winner: Int? = null,
     val busy: Boolean = false,
     val error: String? = null,

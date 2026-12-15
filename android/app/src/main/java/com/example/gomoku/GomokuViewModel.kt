@@ -65,10 +65,13 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     init {
         act("初始化失败") {
             load()
+            if (game.value.moves.isNotEmpty() || game.value.winner != null) {
+                game.value = game.value.copy(started = true)
+            }
             reset(main, game.value.human)
             restore(main, game.value.moves)
             ready = true
-            if (aiTurn() && whale.value.pending == null) ai()
+            if (game.value.started && aiTurn() && whale.value.pending == null) ai()
             greet()
         }
     }
@@ -76,7 +79,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     fun newGame(mode: String = game.value.mode, human: Int = game.value.human, silent: Boolean = false) {
         act("新局失败") {
             reset(main, human)
-            game.value = GameUiState(mode = mode, human = human, busy = true)
+            game.value = GameUiState(mode = mode, human = human, started = false, busy = false)
             whale.value = whale.value.copy(pending = null)
             previousAi = null
             rolled.clear()
@@ -89,8 +92,16 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             lastBanter = -10
             ready = true
             mood(PetMood.IDLE)
+        }
+    }
+
+    fun startGame() {
+        val cur = game.value
+        if (!ready || cur.busy || cur.started || cur.winner != null) return
+        act("开局失败") {
+            game.value = cur.copy(started = true)
             if (aiTurn()) ai()
-            else if (!silent && mode == "ai") newGameLine()
+            else if (cur.mode == "ai") newGameLine()
         }
     }
 
@@ -101,11 +112,23 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun canPlay(): Boolean = game.value.let {
-        ready && !it.busy && it.winner == null && whale.value.pending == null && !aiTurn()
+        ready && it.started && !it.busy && it.winner == null && whale.value.pending == null && !aiTurn()
     }
 
     fun place(r: Int, c: Int) {
         val before = game.value
+        if (!before.started && before.winner == null && !before.busy) {
+            speak(
+                listOf(
+                    "还没点下面「开始」就想偷跑落子呀？",
+                    "先点下方正中的「开始」按钮再落子哦～",
+                    "别急别急，点一下底部的「开始」就可以开局啦！",
+                ),
+                if (level.number <= 2) PetMood.SMUG else PetMood.IDLE,
+            )
+            bounce()
+            return
+        }
         if (!canPlay() || before.moves.any { it.r == r && it.c == c }) return
         act("落子失败") {
             val move = Move(r, c, before.current)
