@@ -14,9 +14,13 @@ const savedPrefs = loadJson("qifeng-prefs-v2", {
   mode: "ai", // "ai" | "local"
   human: 1, // 1=black, 2=white
   dark: false,
+  boardTheme: "wood", // "wood" | "walnut" | "bamboo"
+  showCoords: false,
   showNumbers: false,
+  soundEnabled: true,
   showPet: true,
   petBanter: true,
+  petProactive: true,
 });
 
 const savedPet = loadJson("qifeng-pet-pos-v2", {
@@ -66,9 +70,15 @@ const state = {
   human: savedPrefs.human,
   mode: savedPrefs.mode,
   dark: savedPrefs.dark,
+  boardTheme: savedPrefs.boardTheme,
+  showCoords: savedPrefs.showCoords,
   showNumbers: savedPrefs.showNumbers,
+  soundEnabled: savedPrefs.soundEnabled,
   showPet: savedPrefs.showPet,
   petBanter: savedPrefs.petBanter,
+  petProactive: savedPrefs.petProactive,
+  confirmAction: null,
+  settingsNotice: "",
   winner: null,
   started: false,
   preStartClicks: 0,
@@ -151,10 +161,37 @@ function savePrefs() {
     mode: state.mode,
     human: state.human,
     dark: state.dark,
+    boardTheme: state.boardTheme,
+    showCoords: state.showCoords,
     showNumbers: state.showNumbers,
+    soundEnabled: state.soundEnabled,
     showPet: state.showPet,
     petBanter: state.petBanter,
+    petProactive: state.petProactive,
   }));
+}
+
+let audioCtx = null;
+function playStoneSound(isAi = false) {
+  if (!state.soundEnabled) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    if (!audioCtx) audioCtx = new Ctx();
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = "triangle";
+    osc.frequency.setValueAtTime(isAi ? 260 : 320, now);
+    osc.frequency.exponentialRampToValueAtTime(95, now + 0.055);
+    gain.gain.setValueAtTime(0.18, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.07);
+  } catch (_) {}
 }
 
 function savePetPos() {
@@ -198,7 +235,7 @@ function setPetMood(mood, revertMs = 0) {
   }
 }
 
-function scheduleThinkMood(delayMs = 260) {
+function scheduleThinkMood(delayMs = 450) {
   if (state.petThinkDelayTimer) clearTimeout(state.petThinkDelayTimer);
   state.petThinkDelayTimer = setTimeout(() => {
     state.petThinkDelayTimer = null;
@@ -215,6 +252,17 @@ function clearThinkMood() {
   }
   if (state.petMood === "think") {
     setPetMood("idle");
+  }
+}
+
+function clearSpeech() {
+  if (state.petSpeechTimer) {
+    clearTimeout(state.petSpeechTimer);
+    state.petSpeechTimer = null;
+  }
+  if (state.petSpeech) {
+    state.petSpeech = "";
+    updatePetDom();
   }
 }
 
@@ -888,7 +936,7 @@ function renderSettings() {
         </div>
 
         <div class="card">
-          <div class="card-title">外观与小鲸桌宠</div>
+          <div class="card-title">棋盘与音效</div>
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-name">界面主题</div>
@@ -897,6 +945,29 @@ function renderSettings() {
             <div class="seg-group">
               <button class="seg-opt ${!state.dark ? "active" : ""}" data-set-dark="0">浅色</button>
               <button class="seg-opt ${state.dark ? "active" : ""}" data-set-dark="1">深色</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">棋盘风格</div>
+              <div class="setting-desc">切换棋盘木纹与配色氛围</div>
+            </div>
+            <div class="seg-group">
+              <button class="seg-opt ${state.boardTheme === "wood" ? "active" : ""}" data-set-board="wood">暖木</button>
+              <button class="seg-opt ${state.boardTheme === "walnut" ? "active" : ""}" data-set-board="walnut">胡桃</button>
+              <button class="seg-opt ${state.boardTheme === "bamboo" ? "active" : ""}" data-set-board="bamboo">竹青</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">棋盘坐标标尺</div>
+              <div class="setting-desc">在棋盘边缘显示 A–O / 1–15 坐标，方便对照 AI 推荐点</div>
+            </div>
+            <div class="seg-group">
+              <button class="seg-opt ${!state.showCoords ? "active" : ""}" data-set-coords="0">关闭</button>
+              <button class="seg-opt ${state.showCoords ? "active" : ""}" data-set-coords="1">显示</button>
             </div>
           </div>
 
@@ -911,6 +982,20 @@ function renderSettings() {
             </div>
           </div>
 
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">落子音效</div>
+              <div class="setting-desc">落子时播放轻脆木质音效</div>
+            </div>
+            <div class="seg-group">
+              <button class="seg-opt ${state.soundEnabled ? "active" : ""}" data-set-sound="1">开启</button>
+              <button class="seg-opt ${!state.soundEnabled ? "active" : ""}" data-set-sound="0">静音</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">小鲸互动桌宠</div>
           <div class="setting-row">
             <div class="setting-info">
               <div class="setting-name">显示小鲸桌宠</div>
@@ -932,7 +1017,56 @@ function renderSettings() {
               <button class="seg-opt ${!state.petBanter ? "active" : ""}" data-set-banter="0">静音</button>
             </div>
           </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">小鲸主动请求</div>
+              <div class="setting-desc">允许小鲸按好感度主动提出悔棋、认输或求和</div>
+            </div>
+            <div class="seg-group">
+              <button class="seg-opt ${state.petProactive ? "active" : ""}" data-set-proactive="1">允许</button>
+              <button class="seg-opt ${!state.petProactive ? "active" : ""}" data-set-proactive="0">关闭</button>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">小鲸位置归位</div>
+              <div class="setting-desc">把悬浮小鲸一键放回窗口右侧边缘</div>
+            </div>
+            <button class="btn-secondary" data-action="reset-pet-pos">右侧归位</button>
+          </div>
         </div>
+
+        <div class="card">
+          <div class="card-title">数据管理</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">清空历史棋谱</div>
+              <div class="setting-desc">删除本地全部 ${state.records.length} 条对局记录与战绩统计（不可恢复）</div>
+            </div>
+            <button class="btn-danger ${state.confirmAction === "clear-records" ? "confirming" : ""}" data-action="clear-records" ${state.records.length === 0 ? "disabled" : ""}>${state.confirmAction === "clear-records" ? "再次点击确认" : "清空棋谱"}</button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">重置小鲸好感度</div>
+              <div class="setting-desc">将好感度重置为初始 Lv.1（12 分）并清空今日进度</div>
+            </div>
+            <button class="btn-danger ${state.confirmAction === "reset-affinity" ? "confirming" : ""}" data-action="reset-affinity">${state.confirmAction === "reset-affinity" ? "再次点击确认" : "重置好感"}</button>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">清除全部本地数据</div>
+              <div class="setting-desc">同时清空棋谱、好感度与偏好设置，恢复出厂状态</div>
+            </div>
+            <button class="btn-danger ${state.confirmAction === "reset-all" ? "confirming" : ""}" data-action="reset-all">${state.confirmAction === "reset-all" ? "再次点击确认" : "全部清除"}</button>
+          </div>
+        </div>
+
+        ${state.settingsNotice ? `<div class="toast"><span>${escapeHtml(state.settingsNotice)}</span><button data-action="dismiss">×</button></div>` : ""}
+        <div class="about-foot">棋逢小鲸 v2.0.1 · C++20 纯算法引擎 · MIT 开源</div>
       </div>
     </div>
   `;
@@ -1024,6 +1158,13 @@ function ensurePetPosition() {
   }
 }
 
+const PRELOADED_SPRITES = ["whale_idle.png", "whale_think.png", "whale_smug.png", "whale_panic.png", "whale_dizzy.png", "whale_peek.png"].map((name) => {
+  const im = new Image();
+  im.src = spriteUrl(name);
+  if (typeof im.decode === "function") im.decode().catch(() => {});
+  return im;
+});
+
 function renderPet() {
   let el = document.querySelector("#whale-pet");
   if (!state.showPet || state.page === "records" || state.page === "settings") {
@@ -1034,6 +1175,14 @@ function renderPet() {
   if (!el) {
     el = document.createElement("div");
     el.id = "whale-pet";
+    el.innerHTML = `
+      <div class="pet-body">
+        <div class="pet-shadow"></div>
+        <img class="pet-img" alt="小鲸" draggable="false" />
+        <div class="think-cloud" style="display:none;"><span class="think-dot"></span><span class="think-dot"></span><span class="think-dot"></span></div>
+      </div>
+      <div class="pet-overlay"></div>
+    `;
     document.body.appendChild(el);
     attachPetDrag(el);
   }
@@ -1060,15 +1209,29 @@ function updatePetDom() {
   const spriteFile = pickSpriteFile(isDocked);
   const isPeekSprite = spriteFile === "whale_peek.png";
 
-  el.className = "pet-wrap"
+  const nextClass = "pet-wrap"
     + ` mood-${state.petMood}`
     + (state.petPos.dock === "right" ? " docked-right" : "")
     + (state.petPos.dock === "left" ? " docked-left" : "")
     + (isLeft ? " on-left" : "")
     + (isNearBottom ? " near-bottom" : "")
     + (state.petMenuOpen ? " menu-open" : "");
+  if (el.className !== nextClass) el.className = nextClass;
   el.style.left = `${state.petPos.x}px`;
   el.style.top = `${state.petPos.y}px`;
+
+  const img = el.querySelector(".pet-img");
+  if (img) {
+    img.classList.toggle("side-sprite", isPeekSprite);
+    if (img.dataset.sprite !== spriteFile) {
+      img.dataset.sprite = spriteFile;
+      img.src = spriteUrl(spriteFile);
+    }
+  }
+  const cloud = el.querySelector(".think-cloud");
+  if (cloud) {
+    cloud.style.display = state.petMood === "think" ? "flex" : "none";
+  }
 
   const tier = getAffinityTier();
   const ev = state.page === "replay" ? state.replay?.evalInfo : state.lastEval;
@@ -1076,12 +1239,9 @@ function updatePetDom() {
   const isBusy = state.page === "replay" ? state.replay?.busy : state.busy;
   const canAccept = state.page === "game" && Boolean(sug) && !isBusy && state.winner === null;
 
-  el.innerHTML = `
-    <div class="pet-body">
-      <div class="pet-shadow"></div>
-      <img class="pet-img ${isPeekSprite ? "side-sprite" : ""}" src="${spriteUrl(spriteFile)}" alt="小鲸" draggable="false" />
-      ${state.petMood === "think" ? `<div class="think-cloud"><span class="think-dot"></span><span class="think-dot"></span><span class="think-dot"></span></div>` : ""}
-    </div>
+  const overlay = el.querySelector(".pet-overlay");
+  if (!overlay) return;
+  const nextOverlayHtml = `
     ${state.pendingRequest ? `
       <div class="pet-request-card" id="pet-request-card">
         <span class="pet-request-badge">${state.pendingRequest.type === "undo" ? "小鲸请求悔棋" : "小鲸提议和棋"}</span>
@@ -1132,19 +1292,22 @@ function updatePetDom() {
       </div>
     ` : ""}
   `;
-
-  el.querySelectorAll("[data-pet-action]").forEach((btn) => {
-    btn.addEventListener("pointerdown", (e) => e.stopPropagation());
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const act = btn.dataset.petAction;
-      if (act === "close") { state.petMenuOpen = false; updatePetDom(); }
-      else if (act === "analyze") { state.page === "replay" ? analyzeReplay() : analyzeCurrent(); }
-      else if (act === "accept") { if (state.suggestion) { state.petMenuOpen = false; playMove(state.suggestion, true); } }
-      else if (act === "req-accept") { respondProactiveRequest(true); }
-      else if (act === "req-reject") { respondProactiveRequest(false); }
+  if (overlay.dataset.html !== nextOverlayHtml) {
+    overlay.dataset.html = nextOverlayHtml;
+    overlay.innerHTML = nextOverlayHtml;
+    overlay.querySelectorAll("[data-pet-action]").forEach((btn) => {
+      btn.addEventListener("pointerdown", (e) => e.stopPropagation());
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const act = btn.dataset.petAction;
+        if (act === "close") { state.petMenuOpen = false; updatePetDom(); }
+        else if (act === "analyze") { state.page === "replay" ? analyzeReplay() : analyzeCurrent(); }
+        else if (act === "accept") { if (state.suggestion) { state.petMenuOpen = false; playMove(state.suggestion, true); } }
+        else if (act === "req-accept") { respondProactiveRequest(true); }
+        else if (act === "req-reject") { respondProactiveRequest(false); }
+      });
     });
-  });
+  }
 }
 
 function attachPetDrag(el) {
@@ -1452,14 +1615,31 @@ function bindEvents() {
   app.querySelectorAll("[data-set-dark]").forEach((el) => {
     el.addEventListener("click", () => { state.dark = el.dataset.setDark === "1"; savePrefs(); render(); });
   });
+  app.querySelectorAll("[data-set-board]").forEach((el) => {
+    el.addEventListener("click", () => { state.boardTheme = el.dataset.setBoard; savePrefs(); render(); });
+  });
+  app.querySelectorAll("[data-set-coords]").forEach((el) => {
+    el.addEventListener("click", () => { state.showCoords = el.dataset.setCoords === "1"; savePrefs(); render(); });
+  });
   app.querySelectorAll("[data-set-nums]").forEach((el) => {
     el.addEventListener("click", () => { state.showNumbers = el.dataset.setNums === "1"; savePrefs(); render(); });
+  });
+  app.querySelectorAll("[data-set-sound]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.soundEnabled = el.dataset.setSound === "1";
+      savePrefs();
+      if (state.soundEnabled) playStoneSound(false);
+      render();
+    });
   });
   app.querySelectorAll("[data-set-pet]").forEach((el) => {
     el.addEventListener("click", () => { state.showPet = el.dataset.setPet === "1"; savePrefs(); render(); });
   });
   app.querySelectorAll("[data-set-banter]").forEach((el) => {
     el.addEventListener("click", () => { state.petBanter = el.dataset.setBanter === "1"; savePrefs(); render(); });
+  });
+  app.querySelectorAll("[data-set-proactive]").forEach((el) => {
+    el.addEventListener("click", () => { state.petProactive = el.dataset.setProactive === "1"; savePrefs(); render(); });
   });
 
   const slider = document.querySelector("#move-slider");
@@ -1477,10 +1657,86 @@ function bindEvents() {
 
 async function handleAction(action) {
   try {
-    if (action === "records") { state.page = "records"; state.replay = null; state.petMenuOpen = false; render(); return; }
-    if (action === "settings") { state.page = "settings"; state.petMenuOpen = false; render(); return; }
-    if (action === "back") { state.page = "game"; render(); return; }
-    if (action === "dismiss") { state.error = null; if (state.replay) state.replay.error = null; render(); return; }
+    if (action === "records") { state.page = "records"; state.replay = null; state.petMenuOpen = false; state.confirmAction = null; render(); return; }
+    if (action === "settings") { state.page = "settings"; state.petMenuOpen = false; state.confirmAction = null; state.settingsNotice = ""; render(); return; }
+    if (action === "back") { state.page = "game"; state.confirmAction = null; state.settingsNotice = ""; render(); return; }
+    if (action === "dismiss") { state.error = null; state.settingsNotice = ""; if (state.replay) state.replay.error = null; render(); return; }
+    if (action === "reset-pet-pos") {
+      state.petPos = { x: null, y: null, dock: "right" };
+      localStorage.removeItem("qifeng-pet-pos-v2");
+      state.settingsNotice = "小鲸已归位到窗口右侧边缘";
+      render();
+      return;
+    }
+    if (action === "clear-records") {
+      if (state.confirmAction !== "clear-records") {
+        state.confirmAction = "clear-records";
+        render();
+        return;
+      }
+      state.confirmAction = null;
+      state.records = [];
+      await call("write_records", { records: [] });
+      state.settingsNotice = "已清空全部历史棋谱与战绩";
+      render();
+      return;
+    }
+    if (action === "reset-affinity") {
+      if (state.confirmAction !== "reset-affinity") {
+        state.confirmAction = "reset-affinity";
+        render();
+        return;
+      }
+      state.confirmAction = null;
+      state.affinity = {
+        points: XIAOJING_RULES.initialAffinity,
+        lastGreetDay: "",
+        replayRewardDay: "",
+        replayRewardCount: 0,
+        dailyGainDay: "",
+        dailyGain: 0,
+      };
+      localStorage.setItem("qifeng-affinity-v2", JSON.stringify(state.affinity));
+      state.settingsNotice = "小鲸好感度已重置为 Lv.1（12 分）";
+      render();
+      return;
+    }
+    if (action === "reset-all") {
+      if (state.confirmAction !== "reset-all") {
+        state.confirmAction = "reset-all";
+        render();
+        return;
+      }
+      state.confirmAction = null;
+      state.records = [];
+      await call("write_records", { records: [] });
+      localStorage.removeItem("qifeng-prefs-v2");
+      localStorage.removeItem("qifeng-pet-pos-v2");
+      localStorage.removeItem("qifeng-affinity-v2");
+      state.mode = "ai";
+      state.human = 1;
+      state.dark = false;
+      state.boardTheme = "wood";
+      state.showCoords = false;
+      state.showNumbers = false;
+      state.soundEnabled = true;
+      state.showPet = true;
+      state.petBanter = true;
+      state.petProactive = true;
+      state.petPos = { x: null, y: null, dock: "right" };
+      state.affinity = {
+        points: XIAOJING_RULES.initialAffinity,
+        lastGreetDay: "",
+        replayRewardDay: "",
+        replayRewardCount: 0,
+        dailyGainDay: "",
+        dailyGain: 0,
+      };
+      await resetMatch(true, true);
+      state.settingsNotice = "已清除全部本地数据并恢复默认设置";
+      render();
+      return;
+    }
     if (action === "start") { await startMatch(); return; }
     if (action === "new") { await resetMatch(false); return; }
     if (action === "toggle-side") {
@@ -1639,6 +1895,7 @@ async function commitAiMove(ev) {
     return;
   }
   const moved = await call("move_stone", { r: ev.move.r, c: ev.move.c, player: state.current });
+  playStoneSound(true);
   state.moves = parseMoves(moved.moves);
   state.current = state.moves.length % 2 === 0 ? 1 : 2;
   state.winner = moved.winner ?? null;
@@ -1793,7 +2050,7 @@ async function triggerAiMove() {
   const ev = evalFromAnalyze(res, state.current);
   state.lastEval = ev;
 
-  if (state.mode === "ai" && ev.hasValidScore && ev.move) {
+  if (state.mode === "ai" && state.petProactive && ev.hasValidScore && ev.move) {
     const tier = getAffinityTier();
     const ply = state.moves.length;
 
@@ -1939,6 +2196,7 @@ async function playMove(pt, fromAssist) {
   state.busy = true;
   state.error = null;
   state.consecutiveDrawOffers = 0;
+  clearSpeech();
   render();
 
   const followedSuggestion = state.mode === "ai" && (
@@ -1950,6 +2208,7 @@ async function playMove(pt, fromAssist) {
   }
 
   const moved = await call("move_stone", { r: pt.r, c: pt.c, player: state.current });
+  playStoneSound(false);
   state.moves = parseMoves(moved.moves);
   state.current = state.moves.length % 2 === 0 ? 1 : 2;
   state.winner = moved.winner ?? null;
@@ -2301,17 +2560,45 @@ function paintBoard(moves, suggestion, showNumbers) {
   const bottom = w - pad;
 
   const bg = ctx.createLinearGradient(0, 0, w, w);
+  let lineColor = "rgba(110,85,53,0.78)";
+  let starColor = "#6e5535";
   if (state.dark) {
-    bg.addColorStop(0, "#634e38");
-    bg.addColorStop(1, "#53402c");
+    if (state.boardTheme === "bamboo") {
+      bg.addColorStop(0, "#384c3e");
+      bg.addColorStop(1, "#2c3d31");
+      lineColor = "rgba(195,222,198,0.68)";
+      starColor = "#c3dec6";
+    } else if (state.boardTheme === "walnut") {
+      bg.addColorStop(0, "#4a3828");
+      bg.addColorStop(1, "#3a2b1e");
+      lineColor = "rgba(218,192,158,0.72)";
+      starColor = "#dac09e";
+    } else {
+      bg.addColorStop(0, "#634e38");
+      bg.addColorStop(1, "#53402c");
+      lineColor = "rgba(225,199,157,0.75)";
+      starColor = "#e1c79d";
+    }
   } else {
-    bg.addColorStop(0, "#dfc18b");
-    bg.addColorStop(1, "#d5b378");
+    if (state.boardTheme === "bamboo") {
+      bg.addColorStop(0, "#cde0be");
+      bg.addColorStop(1, "#bbd2aa");
+      lineColor = "rgba(58,86,58,0.74)";
+      starColor = "#3a563a";
+    } else if (state.boardTheme === "walnut") {
+      bg.addColorStop(0, "#b68f67");
+      bg.addColorStop(1, "#a27b53");
+      lineColor = "rgba(62,40,22,0.78)";
+      starColor = "#3e2816";
+    } else {
+      bg.addColorStop(0, "#dfc18b");
+      bg.addColorStop(1, "#d5b378");
+    }
   }
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, w);
 
-  ctx.strokeStyle = state.dark ? "rgba(225,199,157,0.75)" : "rgba(110,85,53,0.78)";
+  ctx.strokeStyle = lineColor;
   for (let i = 0; i < SIZE; i += 1) {
     const p = pad + i * cell;
     ctx.lineWidth = (i === 0 || i === SIZE - 1) ? 1.8 : 1;
@@ -2319,11 +2606,25 @@ function paintBoard(moves, suggestion, showNumbers) {
     ctx.beginPath(); ctx.moveTo(p, pad); ctx.lineTo(p, bottom); ctx.stroke();
   }
 
-  ctx.fillStyle = state.dark ? "#e1c79d" : "#6e5535";
+  ctx.fillStyle = starColor;
   for (const [r, c] of [[3, 3], [3, 11], [7, 7], [11, 3], [11, 11]]) {
     ctx.beginPath();
     ctx.arc(pad + c * cell, pad + r * cell, cell * 0.08, 0, Math.PI * 2);
     ctx.fill();
+  }
+
+  if (state.showCoords) {
+    ctx.save();
+    ctx.font = `500 ${Math.max(8, Math.round(cell * 0.28))}px "Microsoft YaHei UI", sans-serif`;
+    ctx.fillStyle = lineColor;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (let i = 0; i < SIZE; i += 1) {
+      const p = pad + i * cell;
+      ctx.fillText(String.fromCharCode(65 + i), p, pad * 0.42);
+      ctx.fillText(String(15 - i), pad * 0.42, p);
+    }
+    ctx.restore();
   }
 
   moves.forEach((m, idx) => {

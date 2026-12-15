@@ -1158,6 +1158,12 @@ Point Engine::compute_move(Board& board, int player) {
     return Point{-1, -1};
 }
 
+Point Engine::compute_move(Board& board, int player, double started, double seconds) {
+    if (!impl_->competition) return compute_move(board, player);
+    auto turn = impl_->deep->competition_turn(started, seconds);
+    return compute_move(board, player);
+}
+
 TurnAnalysis Engine::analyze_turn(Board& board, int player, bool complete_scores,
                                   std::optional<Point> forbidden_root_move,
                                   double temp_scale) {
@@ -1183,5 +1189,3 @@ LeafEvalStatus Engine::leaf_eval_status() const {
 }
 
 }  // namespace gomoku
-
-

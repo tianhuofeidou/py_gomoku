@@ -232,16 +232,12 @@ void with_simulated_move(S& s, Board& board, int r, int c, int player, F&& body)
     board[r][c] = EMPTY;
 }
 
-template <class S>
-void set_vcf_deadline_impl(S& s, std::optional<double> deadline) {
-    if constexpr (requires { s.set_vcf_deadline(deadline); }) {
-        s.set_vcf_deadline(deadline);
-    } else if constexpr (requires { s.vcf_deadline = deadline; }) {
-        s.vcf_deadline = deadline;
-    } else if constexpr (requires { s.vcf_deadline = 0.0; }) {
-        if (deadline.has_value()) s.vcf_deadline = *deadline;
-        else s.vcf_deadline = std::numeric_limits<double>::infinity();
-    }
+void set_vcf_deadline_impl(Search& s, std::optional<double> deadline) {
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::time_point> point;
+    if (deadline) point = Clock::time_point(std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(*deadline)));
+    s.vcf_deadline = point;
 }
 
 template <class S>
@@ -2495,34 +2491,42 @@ std::vector<Ranked> DeepSearch::competition_rows(Board& board, int player) {
     } catch (const ReturnMove&) {
         clock->interrupted = true;
     }
-
     std::vector<Ranked> rows;
-    std::vector<Point> unknown;
-    const std::vector<Edge> edges = root->edges.has_value() ? *root->edges
-                                                            : std::vector<Edge>{};
-    for (const auto& edge : edges) {
-        auto it = root->children.find(move_key(edge));
-        TreeNodePtr child = it == root->children.end() ? nullptr : it->second;
-        if (!child || !child->move_result.has_value()
-            || (clock->interrupted
-                && child->continued_epoch != tree_epoch
-                && state_forced(child->move_result->state) == 0)) {
-            unknown.push_back({edge.r, edge.c});
-            continue;
+    std::optional<Point> unknown;
+    // 正常建树时 edges 已含待展开批次。按原顺序只取一个合法兜底，
+    // 不让坐标排序、重复出现的边或未开放批次覆盖已有选择。
+    auto legal = [&](const Edge& edge) {
+        return edge.player == player && edge.r >= 0 && edge.r < SIZE
+            && edge.c >= 0 && edge.c < SIZE && board[edge.r][edge.c] == EMPTY;
+    };
+    if (root->edges) {
+        for (const auto& edge : *root->edges) {
+            if (!legal(edge)) continue;
+            auto it = root->children.find(move_key(edge));
+            TreeNodePtr child = it == root->children.end() ? nullptr : it->second;
+            if (!child || !child->move_result.has_value()
+                || (clock->interrupted && child->continued_epoch != tree_epoch
+                    && state_forced(child->move_result->state) == 0)) {
+                if (!unknown) unknown = Point{edge.r, edge.c};
+                continue;
+            }
+            const MoveResult& value = *child->move_result;
+            Ranked row = candidate_result(edge.r, edge.c, value.score, value.state);
+            row.score_complete = value.complete;
+            rows.push_back(row);
         }
-        const MoveResult& value = *child->move_result;
-        Ranked row = candidate_result(edge.r, edge.c, value.score, value.state);
-        row.score_complete = value.complete;
-        rows.push_back(row);
     }
-    if (clock->interrupted && !unknown.empty()) {
-        bool all_lose = true;
-        for (const auto& row : rows) {
-            if (row.state != STATE_LOSE) { all_lose = false; break; }
+    if (clock->interrupted && std::all_of(rows.begin(), rows.end(),
+            [](const Ranked& row) { return row.state == STATE_LOSE; })) {
+        if (!unknown) {
+            for (const auto& edge : root->pending_edges) {
+                if (!legal(edge) || root->children.count(move_key(edge))) continue;
+                unknown = Point{edge.r, edge.c};
+                break;
+            }
         }
-        if (all_lose) {
-            Ranked fallback = candidate_result(unknown.front().first,
-                                               unknown.front().second, 0.0);
+        if (unknown) {
+            Ranked fallback = candidate_result(unknown->first, unknown->second, 0.0);
             fallback.score_complete = false;
             rows.push_back(fallback);
         }

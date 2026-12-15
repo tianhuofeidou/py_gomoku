@@ -4,6 +4,7 @@
 #include "types.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstdlib>
 #include <iostream>
@@ -231,9 +232,15 @@ struct Brain::Impl {
             return std::nullopt;
         }
 
-        // 比赛时钟缺口：Python 在此按 competition_turn(started, limit/1000) 传本手时限；
-        // Engine 公开契约只有 set_competition(bool)，无法注入本手开始时间与时限。
-        Point move = engine->compute_move(*board, player);
+        const auto started_at = std::chrono::steady_clock::now();
+        const double started = std::chrono::duration<double>(started_at.time_since_epoch()).count();
+        long long limit_ms = timeout_turn > 0 ? timeout_turn : 30000;
+        if (time_left.has_value()) {
+            const auto remaining = std::max(0LL, *time_left);
+            limit_ms = std::min(limit_ms, remaining);
+        }
+        Point move = engine->compute_move(*board, player, started,
+                                          static_cast<double>(limit_ms) / 1000.0);
         if (move.first == -1 && move.second == -1) {
             // 等价 service.ai_move 的兼容兜底，不复制任何搜索/选点逻辑。
             move = fallback_legal_move(*board);

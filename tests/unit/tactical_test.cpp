@@ -262,6 +262,23 @@ void test_vcf_proof_and_root_proof() {
                   "root proof must return only G8 with weight 100");
             check(before.matches(*search, board),
                   "root tactical candidates must restore board and state");
+
+            DeepSearch deep(*search);
+            {
+                auto turn = deep.competition_turn(DeepSearch::monotonic_now(), 0.0);
+                check(search->vcf_deadline.has_value(), "turn propagates settle deadline");
+                check(!vcf_proof(*search, board, player).has_value(),
+                      "expired competition deadline stops proven VCF attack");
+                const auto [expired_reason, expired_points] =
+                    tactical_candidates(*search, board, player, false);
+                check(expired_reason == "opp-vcf" && weight_at(expired_points, g8).has_value(),
+                      "deadline retains the original threat and unresolved G8");
+                check(before.matches(*search, board), "expired VCF restores board and tables");
+            }
+            check(!deep.competition_active() && !search->vcf_deadline.has_value(),
+                  "normal turn exit clears tree clock and tactical deadline");
+            check(vcf_proof(*search, board, player) == std::optional<Point>{g8},
+                  "VCF attack works again after timed turn");
         }
     }
 
@@ -527,6 +544,19 @@ void test_forcing_unblock_start_is_kept_with_real_move() {
         }
         const Snapshot before = Snapshot::take(*search, board);
         const int player = swap ? WHITE : BLACK;
+        // 截止时保留 I11，但不能继续求出 J12、I10，也不能把未决入口判成无解。
+        {
+            DeepSearch timed(*search);
+            auto turn = timed.competition_turn(DeepSearch::monotonic_now(), 0.0);
+            VcfPlan partial;
+            const auto [reason, pending] = tactical_candidates(*search, board, player, false, &partial);
+            const Point start = rc("I11");
+            check(reason == "opp-vcf" && weight_at(pending, start).has_value(),
+                  "expired K5 retains the unresolved I11 defense");
+            check(partial && partial->moves.count(start) && !partial->moves.at(start),
+                  "expired K5 must not extend I11 to J12");
+            check(before.matches(*search, board), "expired K5 restores board and state");
+        }
         VcfPlan plan;
         const auto [reason, points] = tactical_candidates(*search, board, player, false, &plan);
         check(reason == "opp-vcf", "K5 must be a defense position");

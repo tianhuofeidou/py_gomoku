@@ -8,7 +8,7 @@
 
 *核心算法由作者独立构思与设计，程序工程及跨平台实现由作者与大语言模型协作完成。*
 
-![Version](https://img.shields.io/badge/version-v2.0.0-704A2A?style=flat-square)
+![Version](https://img.shields.io/badge/version-v2.0.1-704A2A?style=flat-square)
 ![Engine](https://img.shields.io/badge/Engine-C%2B%2B20-00599C?style=flat-square)
 ![Desktop](https://img.shields.io/badge/Desktop-Tauri%20v2-24C8DB?style=flat-square)
 ![Android](https://img.shields.io/badge/Android-Kotlin%20%2B%20C%2B%2B%20JNI-3DDC84?style=flat-square)

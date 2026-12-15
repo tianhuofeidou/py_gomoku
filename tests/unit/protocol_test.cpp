@@ -1,4 +1,6 @@
 #include "protocol/protocol.hpp"
+#include "tree/tree.hpp"
+#include <chrono>
 #include "types.hpp"
 
 #include <algorithm>
@@ -93,6 +95,35 @@ void test_handshake_and_info() {
           "case-insensitive ABOUT");
     check(lower.handle("RESTART") == std::optional<std::string>("OK"), "RESTART -> OK");
     lower.reset();
+}
+
+void test_competition_deadline() {
+    ProtocolOptions options;
+    options.competition = true;
+    Brain brain(options);
+    check(brain.handle("START 15") == std::optional<std::string>("OK"), "timed START");
+    check(!brain.handle("INFO timeout_turn 30000").has_value(), "timed turn limit");
+    check(!brain.handle("INFO time_left 0").has_value(), "expired match clock");
+    int probes = 0;
+    DeepSearch::monotonic_override = [&]() {
+        ++probes;
+        return std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const auto reply = brain.handle("TURN 7,7");
+    check(probes > 0, "protocol turn actually consults the search clock");
+    probes = 0;
+    int x = -1, y = -1;
+    check(parse_protocol_coord(reply, x, y) && (x != 7 || y != 7), "expired turn returns legal reply");
+    check(!brain.handle("INFO time_left 30000").has_value(), "restore match clock");
+    check(!brain.handle("INFO timeout_turn 1").has_value(), "short turn limit");
+    int x2 = -1, y2 = -1;
+    auto next = brain.handle(x == 0 && y == 0 ? "TURN 1,0" : "TURN 0,0");
+    DeepSearch::monotonic_override = {};
+    check(probes > 0, "next turn starts a fresh competition clock");
+    check(parse_protocol_coord(next, x2, y2) && (x2 != x || y2 != y)
+          && (x2 != 7 || y2 != 7) && (x2 != (x == 0 && y == 0 ? 1 : 0) || y2 != 0),
+          "next timed turn avoids occupied squares");
 }
 
 void test_begin_and_turn_and_active_state() {
@@ -281,6 +312,7 @@ void test_protocol_main() {
 
 int main() {
     test_handshake_and_info();
+    test_competition_deadline();
     test_begin_and_turn_and_active_state();
     test_board_orders();
     test_run_protocol();

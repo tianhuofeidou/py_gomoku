@@ -4,6 +4,7 @@
 #include "state/state.hpp"
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <optional>
@@ -336,6 +337,13 @@ void test_competition_clock(Search& search) {
     DeepSearch deep(search);
     double now = 0.0;
     D::monotonic_override = [&]() { return now; };
+    {
+        auto turn = deep.competition_turn(10.0, 30.0);
+        assert(search.vcf_deadline.has_value());
+        const auto expected = std::chrono::steady_clock::time_point{} + std::chrono::seconds(38);
+        assert(*search.vcf_deadline == expected);
+    }
+    assert(!deep.competition_active() && !search.vcf_deadline.has_value());
     CompetitionClock clock(0.0, 30.0);
     assert(near(clock.settle_at(), 28.0));
     assert(near(clock.return_at(), 29.8));
@@ -361,6 +369,52 @@ void test_competition_clock(Search& search) {
     (void)search;
 }
 
+std::vector<Ranked> competition_pending_rows(Search& search, int state,
+                                              bool pending, bool non_pending_unknown = false,
+                                              int pending_count = 3, bool full_edges = false) {
+    using D = DeepSearch;
+    Board board{};
+    board[1][0] = WHITE;
+    D deep(search);
+    auto turn = deep.competition_turn(D::monotonic_now(), 0.0);
+    auto root = deep.new_tree_node(D::position_key(board));
+    deep.tree_root = root;
+    deep.tree_signature = deep.reuse_signature();
+    root->main_player = BLACK;
+    root->batch_epoch = deep.tree_epoch;
+    root->mover = WHITE;
+    root->edges = std::vector<Edge>{{0, 0, BLACK, 100, 0, 1}};
+    const MoveKey opened{0, 0, BLACK};
+    root->batch_moves = {opened};
+    auto child = deep.new_tree_node(PosKey{});
+    child->continued_epoch = deep.tree_epoch;
+    child->move_result = MoveResult{};
+    child->move_result->state = state;
+    child->move_result->complete = true;
+    root->children.emplace(opened, child);
+    if (non_pending_unknown) {
+        root->edges->push_back(Edge{0, 2, BLACK, 100, 0, 1});
+        root->batch_moves.push_back(MoveKey{0, 2, BLACK});
+    }
+    if (pending) {
+        root->pending_edges = {{1, 0, BLACK, 100, 0, 1},
+                               {2, 2, BLACK, 100, 0, 1},
+                               {1, 1, BLACK, 100, 0, 1}};
+        root->pending_edges.resize(static_cast<std::size_t>(pending_count));
+    }
+    if (full_edges) {
+        root->edges->insert(root->edges->end(), root->pending_edges.begin(), root->pending_edges.end());
+    }
+    const auto queued = root->pending_edges;
+    const Board before = board;
+    const auto output = deep.cached_turn(board, BLACK);
+    assert(turn.clock().interrupted && output.has_value());
+    assert(board == before && root->pending_edges == queued);
+    assert(root->children.size() == 1
+           && root->batch_moves.size() == (non_pending_unknown ? 2u : 1u));
+    return output->rows;
+}
+
 }  // namespace
 
 int main() {
@@ -373,5 +427,29 @@ int main() {
     test_keys_and_signature(*search);
     test_root_contribution(*search);
     test_competition_clock(*search);
+    const auto fallback = competition_pending_rows(*search, DeepSearch::STATE_LOSE, true);
+    // (1,0) 已占，合法待选的原始优先级是 (2,2) 在 (1,1) 前。
+    assert(fallback.size() == 2 && fallback[1].state == DeepSearch::STATE_LOSE);
+    assert(fallback[0].r == 2 && fallback[0].c == 2
+           && fallback[0].state == DeepSearch::STATE_NONE);
+    assert(!fallback[0].score_complete && fallback[0].forced == 0);
+    const auto full = competition_pending_rows(*search, DeepSearch::STATE_LOSE, true, false, 3, true);
+    assert(full.size() == 2 && full[0].r == 2 && full[0].c == 2);
+    assert(!full[0].score_complete && full[1].state == DeepSearch::STATE_LOSE);
+    const auto occupied = competition_pending_rows(*search, DeepSearch::STATE_LOSE, true, false, 1);
+    assert(occupied.size() == 1 && occupied[0].state == DeepSearch::STATE_LOSE);
+    const auto known_non_loss = competition_pending_rows(*search, DeepSearch::STATE_NONE, true);
+    assert(known_non_loss.size() == 1 && known_non_loss.front().state == DeepSearch::STATE_NONE);
+    const auto no_pending = competition_pending_rows(*search, DeepSearch::STATE_LOSE, false);
+    assert(no_pending.size() == 1 && no_pending.front().state == DeepSearch::STATE_LOSE);
+    const auto opened_unknown = competition_pending_rows(
+        *search, DeepSearch::STATE_LOSE, true, true);
+    assert(opened_unknown.size() == 2);
+    assert(opened_unknown.front().r == 0 && opened_unknown.front().c == 2
+           && opened_unknown.front().state == DeepSearch::STATE_NONE);
+    assert(opened_unknown.back().state == DeepSearch::STATE_LOSE);
+    const auto empty_batch = competition_pending_rows(
+        *search, DeepSearch::STATE_LOSE, true, false, 0);
+    assert(empty_batch.size() == 1 && empty_batch.front().state == DeepSearch::STATE_LOSE);
     return 0;
 }

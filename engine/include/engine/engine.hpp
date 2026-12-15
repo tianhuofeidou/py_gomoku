@@ -58,6 +58,7 @@ public:
     void on_move(Board& board, int r, int c, int player);
     // 不落子；无候选时返回 {-1, -1}，分析接口则返回 nullopt。
     Point compute_move(Board& board, int player);
+    Point compute_move(Board& board, int player, double started, double seconds);
     TurnAnalysis analyze_turn(Board& board, int player, bool complete_scores = false,
                            std::optional<Point> forbidden_root_move = std::nullopt,
                            double temp_scale = 1.0);
@@ -73,4 +74,3 @@ private:
 };
 
 }  // namespace gomoku
-

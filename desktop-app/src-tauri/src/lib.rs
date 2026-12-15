@@ -4,14 +4,14 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 
 const SESSION: &str = "tauri-desktop";
 
 #[derive(Default)]
 struct AppState {
-    service: Mutex<Option<GomokuService>>,
+    service: Arc<Mutex<Option<GomokuService>>>,
 }
 
 struct GomokuService {
@@ -108,48 +108,53 @@ fn service_file_name() -> &'static str {
     if cfg!(windows) { "gomoku-service.exe" } else { "gomoku-service" }
 }
 
-fn with_service<T>(app: &AppHandle, state: &State<'_, AppState>, operation: impl FnOnce(&mut GomokuService) -> Result<T, String>) -> Result<T, String> {
-    let mut slot = state.service.lock().map_err(|_| "原生服务锁已损坏".to_owned())?;
-    if slot.is_none() {
-        *slot = Some(GomokuService::start(app)?);
-    }
-    operation(slot.as_mut().expect("service initialized"))
+async fn run_service_request(app: AppHandle, state: State<'_, AppState>, payload: Value) -> Result<Value, String> {
+    let service_arc = Arc::clone(&state.service);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut slot = service_arc.lock().map_err(|_| "原生服务锁已损坏".to_owned())?;
+        if slot.is_none() {
+            *slot = Some(GomokuService::start(&app)?);
+        }
+        slot.as_mut().expect("service initialized").request(payload)
+    })
+    .await
+    .map_err(|error| format!("后台计算线程异常：{error}"))?
 }
 
 #[tauri::command]
-fn reset(app: AppHandle, state: State<'_, AppState>, human_player: i32) -> Result<Value, String> {
-    with_service(&app, &state, |service| service.request(json!({
+async fn reset(app: AppHandle, state: State<'_, AppState>, human_player: i32) -> Result<Value, String> {
+    run_service_request(app, state, json!({
         "op": "reset", "session": SESSION, "human": human_player
-    })))
+    })).await
 }
 
 #[tauri::command]
-fn move_stone(app: AppHandle, state: State<'_, AppState>, r: i32, c: i32, player: i32) -> Result<Value, String> {
-    with_service(&app, &state, |service| service.request(json!({
+async fn move_stone(app: AppHandle, state: State<'_, AppState>, r: i32, c: i32, player: i32) -> Result<Value, String> {
+    run_service_request(app, state, json!({
         "op": "move", "session": SESSION, "r": r, "c": c, "player": player
-    })))
+    })).await
 }
 
 #[tauri::command]
-fn analyze(app: AppHandle, state: State<'_, AppState>, player: i32, forbidden_root_move: Option<[i32; 2]>, temp_scale: Option<f64>) -> Result<Value, String> {
-    with_service(&app, &state, |service| service.request(json!({
+async fn analyze(app: AppHandle, state: State<'_, AppState>, player: i32, forbidden_root_move: Option<[i32; 2]>, temp_scale: Option<f64>) -> Result<Value, String> {
+    run_service_request(app, state, json!({
         "op": "analyze", "session": SESSION, "player": player,
         "forbidden_root_move": forbidden_root_move, "temp_scale": temp_scale.unwrap_or(1.0)
-    })))
+    })).await
 }
 
 #[tauri::command]
-fn undo(app: AppHandle, state: State<'_, AppState>, human_player: i32, by: String) -> Result<Value, String> {
-    with_service(&app, &state, |service| service.request(json!({
+async fn undo(app: AppHandle, state: State<'_, AppState>, human_player: i32, by: String) -> Result<Value, String> {
+    run_service_request(app, state, json!({
         "op": "undo", "session": SESSION, "human": human_player, "by": by
-    })))
+    })).await
 }
 
 #[tauri::command]
-fn rebuild(app: AppHandle, state: State<'_, AppState>, moves: Vec<Value>) -> Result<Value, String> {
-    with_service(&app, &state, |service| service.request(json!({
+async fn rebuild(app: AppHandle, state: State<'_, AppState>, moves: Vec<Value>) -> Result<Value, String> {
+    run_service_request(app, state, json!({
         "op": "rebuild", "session": SESSION, "moves": moves
-    })))
+    })).await
 }
 
 #[tauri::command]

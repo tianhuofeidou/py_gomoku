@@ -3,6 +3,7 @@
 #include "types.hpp"
 
 #include <cmath>
+#include <chrono>
 #include <initializer_list>
 #include <iostream>
 #include <vector>
@@ -62,6 +63,21 @@ void test_empty_analysis_and_compute_move() {
     const Point move = engine.compute_move(board2, BLACK);
     CHECK(move == Point{7, 7});
     CHECK(board2[7][7] == EMPTY);
+}
+
+void test_competition_entry_and_disabled_mode() {
+    Engine engine;
+    Board board = empty_board();
+    engine.set_competition(false);
+    const Point normal = engine.compute_move(board, BLACK, 0.0, 30.0);
+    CHECK(normal == Point{7, 7});
+    engine.set_competition(true);
+    board = empty_board();
+    const auto started = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const Point timed = engine.compute_move(board, BLACK, started, 0.0);
+    CHECK(timed == Point{7, 7});
+    CHECK(board[7][7] == EMPTY);
 }
 
 void test_on_move_and_side_turn() {
@@ -162,6 +178,7 @@ void test_reset_configuration_and_rebuild() {
 }  // namespace
 
 int main() {
+    test_competition_entry_and_disabled_mode();
     test_empty_analysis_and_compute_move();
     test_on_move_and_side_turn();
     test_immediate_five_is_direct_for_both_colors();
