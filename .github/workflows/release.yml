@@ -72,10 +72,10 @@ jobs:
           rm -f SHA256SUMS.txt
           find . -type f ! -name 'SHA256SUMS.txt' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-      - name: Create Draft GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
-            --draft --title "$TAG" --notes "棋逢小鲸 $TAG"
+            --title "$TAG" --notes "棋逢小鲸 $TAG"
