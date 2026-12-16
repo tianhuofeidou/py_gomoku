@@ -50,27 +50,29 @@ fun GomokuApp(model: GomokuViewModel = viewModel()) {
     GomokuTheme(darkTheme = prefs.dark) {
         val colors = MaterialTheme.colorScheme
         Surface(color = colors.background, contentColor = colors.onBackground) {
-            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                Column(
-                    Modifier.align(Alignment.TopCenter).widthIn(max = 720.dp).fillMaxSize()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                ) {
-                    when {
-                        review != null -> {
-                            TopBar("棋谱复盘", { navigate("records") }, "返回记忆", { navigate("game") }, "回到对局")
-                            ReplayContent(review, prefs.dark, model)
-                        }
-                        page == "records" -> {
-                            TopBar("记忆", { navigate("game") }, "返回", { navigate("settings") }, "设置")
-                            RecordsContent(records, stats, pet, model::openReplay)
-                        }
-                        page == "settings" -> {
-                            TopBar("设置", { navigate("game") }, "返回", { navigate("records") }, "记忆")
-                            SettingsContent(game, prefs, model)
-                        }
-                        else -> {
-                            TopBar("棋逢小鲸", { navigate("records") }, "记忆", { navigate("settings") }, "设置")
-                            GameContent(game, stats, pet, prefs, model)
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                    Column(
+                        Modifier.align(Alignment.TopCenter).widthIn(max = 720.dp).fillMaxSize()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        when {
+                            review != null -> {
+                                TopBar("棋谱复盘", { navigate("records") }, "返回记忆", { navigate("game") }, "回到对局")
+                                ReplayContent(review, prefs, model)
+                            }
+                            page == "records" -> {
+                                TopBar("记忆", { navigate("game") }, "返回", { navigate("settings") }, "设置")
+                                RecordsContent(records, stats, pet, model::openReplay)
+                            }
+                            page == "settings" -> {
+                                TopBar("设置", { navigate("game") }, "返回", { navigate("records") }, "记忆")
+                                SettingsContent(game, prefs, model)
+                            }
+                            else -> {
+                                TopBar("棋逢小鲸", { navigate("records") }, "记忆", { navigate("settings") }, "设置")
+                                GameContent(game, stats, pet, prefs, model)
+                            }
                         }
                     }
                 }
@@ -147,7 +149,10 @@ private fun ColumnScope.GameContent(
         game.winner != null -> "${side(game.winner)}方获胜"
         !game.started -> "点击下方「开始」开局"
         pet.pending != null -> "等待你回应小鲸"
-        game.busy -> if (game.mode == "ai" && game.current != game.human) "小鲸正在思考…" else "处理中…"
+        game.busy -> {
+            val base = if (game.mode == "ai" && game.current != game.human) "小鲸正在思考…" else "处理中…"
+            if (game.thinkingSeconds >= XiaojingRules.THINK_TIMER_THRESHOLD_SEC) "$base (${game.thinkingSeconds}s)" else base
+        }
         game.mode == "ai" && game.current != game.human -> "轮到小鲸"
         game.mode == "ai" -> "轮到你落子"
         else -> "${side(game.current)}方落子"
@@ -169,8 +174,11 @@ private fun ColumnScope.GameContent(
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
-        BoardCanvas(game.board, game.moves, game.suggestion, model.canPlay() || !game.started, preferences.dark, model::place,
-            Modifier.size(minOf(maxWidth, maxHeight)), showNumbers = preferences.showNumbers)
+        BoardCanvas(
+            game.board, game.moves, game.suggestion, model.canPlay() || !game.started, preferences.dark, model::place,
+            Modifier.size(minOf(maxWidth, maxHeight)), showNumbers = preferences.showNumbers,
+            boardTheme = preferences.boardTheme, showCoords = preferences.showCoords,
+        )
     }
     game.error?.let {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -187,7 +195,7 @@ private fun ColumnScope.GameContent(
         Button({ model.startGame() }, Modifier.weight(1f), enabled = !game.started && !game.busy && game.winner == null,
             shape = RoundedCornerShape(10.dp), contentPadding = PaddingValues(4.dp)) { Text("开始", maxLines = 1) }
         Action("求和", active, Modifier.weight(1f), model::offerDraw)
-        Action("新局", !game.busy, Modifier.weight(1f)) { model.newGame() }
+        Action("新局", true, Modifier.weight(1f)) { model.newGame() }
     }
 }
 
@@ -202,7 +210,9 @@ private fun Action(label: String, enabled: Boolean, modifier: Modifier = Modifie
 
 @Composable
 private fun SettingsContent(game: GameUiState, prefs: GamePreferences, model: GomokuViewModel) {
-    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    var confirmAction by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         WarmCard(Modifier.fillMaxWidth()) {
             Text("对局设置（切换后自动开新局）", fontWeight = FontWeight.Bold)
             Choice("对弈模式", "人机对弈", "人人对弈", game.mode == "local", !game.busy) {
@@ -213,11 +223,101 @@ private fun SettingsContent(game: GameUiState, prefs: GamePreferences, model: Go
             }
         }
         WarmCard(Modifier.fillMaxWidth()) {
-            Text("外观与小鲸桌宠", fontWeight = FontWeight.Bold)
+            Text("棋盘与音效", fontWeight = FontWeight.Bold)
             Choice("界面主题", "浅色", "深色", prefs.dark) { value -> model.updatePreferences { it.copy(dark = value) } }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("棋盘样式", style = MaterialTheme.typography.bodyMedium)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for ((key, label) in listOf("wood" to "经典木纹", "walnut" to "胡桃木", "bamboo" to "竹韵清雅")) {
+                        FilterChip(
+                            selected = prefs.boardTheme == key,
+                            onClick = { model.updatePreferences { it.copy(boardTheme = key) } },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+            }
             Choice("显示手数", "关闭", "显示", prefs.showNumbers) { value -> model.updatePreferences { it.copy(showNumbers = value) } }
+            Choice("棋盘坐标", "关闭", "A-O / 1-15", prefs.showCoords) { value -> model.updatePreferences { it.copy(showCoords = value) } }
+            Choice("落子音效", "静音", "开启", prefs.sound) { value -> model.updatePreferences { it.copy(sound = value) } }
+        }
+        WarmCard(Modifier.fillMaxWidth()) {
+            Text("小鲸桌宠", fontWeight = FontWeight.Bold)
             Choice("显示小鲸桌宠", "隐藏", "开启", prefs.showPet) { value -> model.updatePreferences { it.copy(showPet = value) } }
             Choice("开启小鲸台词", "静音", "开启", prefs.banter) { value -> model.updatePreferences { it.copy(banter = value) } }
+            Choice("小鲸主动交互", "关闭", "开启", prefs.proactive) { value -> model.updatePreferences { it.copy(proactive = value) } }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("桌宠位置", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                OutlinedButton(onClick = {
+                    model.resetPetPosition()
+                    notice = "已将小鲸归位到右侧屏幕边缘"
+                }) { Text("归位到边缘") }
+            }
+        }
+        WarmCard(Modifier.fillMaxWidth()) {
+            Text("数据管理", fontWeight = FontWeight.Bold)
+            Text("清空类操作需要二次确认，操作不可撤销。", color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall)
+            DangerRow(
+                label = "清空对局记录与战绩",
+                confirming = confirmAction == "records",
+                onRequest = { confirmAction = "records" },
+                onCancel = { confirmAction = null },
+                onConfirm = {
+                    model.clearRecords()
+                    confirmAction = null
+                    notice = "已清空全部对局记录与战绩"
+                },
+            )
+            DangerRow(
+                label = "重置小鲸好感度",
+                confirming = confirmAction == "affinity",
+                onRequest = { confirmAction = "affinity" },
+                onCancel = { confirmAction = null },
+                onConfirm = {
+                    model.resetAffinity()
+                    confirmAction = null
+                    notice = "已重置小鲸好感度至初始值"
+                },
+            )
+            DangerRow(
+                label = "重置全部数据与设置",
+                confirming = confirmAction == "all",
+                onRequest = { confirmAction = "all" },
+                onCancel = { confirmAction = null },
+                onConfirm = {
+                    model.resetAllData()
+                    confirmAction = null
+                    notice = "已恢复默认设置并清空全部本地数据"
+                },
+            )
+            notice?.let {
+                Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DangerRow(
+    label: String,
+    confirming: Boolean,
+    onRequest: () -> Unit,
+    onCancel: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        if (confirming) {
+            TextButton(onClick = onCancel, contentPadding = PaddingValues(horizontal = 8.dp)) { Text("取消") }
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) { Text("确认") }
+        } else {
+            OutlinedButton(onClick = onRequest, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                Text("清除", color = MaterialTheme.colorScheme.error)
+            }
         }
     }
 }
@@ -260,7 +360,7 @@ private fun RecordsContent(records: List<GameRecord>, stats: GameStats, pet: Pet
 }
 
 @Composable
-private fun ColumnScope.ReplayContent(replay: ReplayState, dark: Boolean, model: GomokuViewModel) {
+private fun ColumnScope.ReplayContent(replay: ReplayState, prefs: GamePreferences, model: GomokuViewModel) {
     val total = replay.record.moves.size
     val listLimit = 190.dp
     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(bottom = 8.dp)) {
@@ -273,8 +373,10 @@ private fun ColumnScope.ReplayContent(replay: ReplayState, dark: Boolean, model:
                     Pill(recordResult(replay.record))
                 }
             }
-            BoardCanvas(replay.board, replay.visibleMoves, replay.suggestion, false, dark, { _, _ -> },
-                Modifier.size(boardSize), showNumbers = true)
+            BoardCanvas(
+                replay.board, replay.visibleMoves, replay.suggestion, false, prefs.dark, { _, _ -> },
+                Modifier.size(boardSize), showNumbers = true, boardTheme = prefs.boardTheme, showCoords = prefs.showCoords,
+            )
             WarmCard(Modifier.fillMaxWidth()) {
                 Slider(replay.step.toFloat(), { model.replayTo(it.roundToInt()) }, enabled = !replay.busy && total > 0,
                     valueRange = 0f..total.coerceAtLeast(1).toFloat())

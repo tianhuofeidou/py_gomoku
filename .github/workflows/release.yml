@@ -77,5 +77,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
-            --title "$TAG" --notes "棋逢小鲸 $TAG"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --draft=false --title "$TAG" --notes "棋逢小鲸 $TAG" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" --notes "棋逢小鲸 $TAG"
+          fi

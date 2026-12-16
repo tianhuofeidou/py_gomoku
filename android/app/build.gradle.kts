@@ -11,8 +11,8 @@ android {
         applicationId = "com.example.gomoku"
         minSdk = 24
         targetSdk = 36
-        versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 20000
-        versionName = providers.gradleProperty("versionName").orNull ?: "2.0.0"
+        versionCode = providers.gradleProperty("versionCode").orNull?.toIntOrNull() ?: 20002
+        versionName = providers.gradleProperty("versionName").orNull ?: "2.0.2"
 
         externalNativeBuild {
             cmake {

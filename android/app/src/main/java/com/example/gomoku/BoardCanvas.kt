@@ -32,20 +32,29 @@ fun BoardCanvas(
     onTap: (Int, Int) -> Unit,
     modifier: Modifier = Modifier,
     showNumbers: Boolean = false,
+    boardTheme: String = "wood",
+    showCoords: Boolean = false,
 ) {
     val tap by rememberUpdatedState(onTap)
-    val wood = if (dark) listOf(Color(0xFF634E38), Color(0xFF53402C))
-        else listOf(Color(0xFFDFC18B), Color(0xFFD5B378))
-    val line = if (dark) Color(0xFFE1C79D) else Color(0xFF6E5535)
+    val (wood, line) = when (boardTheme) {
+        "walnut" -> if (dark) listOf(Color(0xFF473326), Color(0xFF39271C)) to Color(0xFFD9BC9A)
+            else listOf(Color(0xFFA87C56), Color(0xFF916744)) to Color(0xFF3F2816)
+        "bamboo" -> if (dark) listOf(Color(0xFF334A3C), Color(0xFF283C30)) to Color(0xFFC0DEC8)
+            else listOf(Color(0xFFCFE0C3), Color(0xFFBACFA9)) to Color(0xFF39523D)
+        else -> if (dark) listOf(Color(0xFF634E38), Color(0xFF53402C)) to Color(0xFFE1C79D)
+            else listOf(Color(0xFFDFC18B), Color(0xFFD5B378)) to Color(0xFF6E5535)
+    }
     Box(
         modifier = modifier
             .aspectRatio(1f)
             .clip(RoundedCornerShape(12.dp))
             .background(Brush.linearGradient(wood))
-            .then(if (enabled) Modifier.pointerInput(Unit) {
+            .then(if (enabled) Modifier.pointerInput(showCoords) {
                 detectTapGestures { offset ->
-                    val cell = size.width / 15f
-                    val pad = cell / 2f
+                    val outer = if (showCoords) size.width * 0.045f else 0f
+                    val inner = size.width - outer * 2f
+                    val cell = inner / 15f
+                    val pad = outer + cell / 2f
                     val c = ((offset.x - pad) / cell).roundToInt().coerceIn(0, 14)
                     val r = ((offset.y - pad) / cell).roundToInt().coerceIn(0, 14)
                     tap(r, c)
@@ -53,14 +62,37 @@ fun BoardCanvas(
             } else Modifier)
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val cell = size.width / 15f
-            val pad = cell / 2f
-            val right = size.width - pad
-            val bottom = size.height - pad
+            val outer = if (showCoords) size.width * 0.045f else 0f
+            val inner = size.width - outer * 2f
+            val cell = inner / 15f
+            val pad = outer + cell / 2f
+            val right = pad + 14 * cell
+            val bottom = pad + 14 * cell
             for (i in 0 until 15) {
                 val p = pad + i * cell
                 drawLine(line.copy(alpha = .76f), Offset(pad, p), Offset(right, p), if (i == 0 || i == 14) 2.4f else 1.25f)
                 drawLine(line.copy(alpha = .76f), Offset(p, pad), Offset(p, bottom), if (i == 0 || i == 14) 2.4f else 1.25f)
+            }
+            if (showCoords) {
+                val coordPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.argb(
+                        195,
+                        (line.red * 255).roundToInt(),
+                        (line.green * 255).roundToInt(),
+                        (line.blue * 255).roundToInt(),
+                    )
+                    textAlign = android.graphics.Paint.Align.CENTER
+                    textSize = (cell * 0.34f).coerceAtLeast(16f)
+                    typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+                }
+                val baselineOffset = -(coordPaint.ascent() + coordPaint.descent()) / 2f
+                val leftX = outer * 0.56f
+                val bottomY = size.height - outer * 0.45f
+                for (i in 0 until 15) {
+                    val p = pad + i * cell
+                    drawContext.canvas.nativeCanvas.drawText((15 - i).toString(), leftX, p + baselineOffset, coordPaint)
+                    drawContext.canvas.nativeCanvas.drawText(('A' + i).toString(), p, bottomY + baselineOffset, coordPaint)
+                }
             }
             for ((r, c) in listOf(3 to 3, 3 to 11, 7 to 7, 11 to 3, 11 to 11)) {
                 drawCircle(line, cell * .075f, Offset(pad + c * cell, pad + r * cell))

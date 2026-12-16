@@ -1,13 +1,22 @@
 package com.example.gomoku
 
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -58,10 +67,19 @@ internal fun XiaojingPet(
         }
     }
 
+    LaunchedEffect(state.resetDockSeq) {
+        if (state.resetDockSeq > 0) {
+            dock = 1
+            savedX = 1f
+            savedY = .58f
+        }
+    }
+
+    val safeInsets = WindowInsets.safeDrawing.asPaddingValues()
     BoxWithConstraints(Modifier.fillMaxSize()) {
         if (!visible) {
             pending?.let {
-                RequestCard(it, busy, onRespond, Modifier.align(Alignment.TopCenter).padding(top = 60.dp).widthIn(max = 290.dp))
+                RequestCard(it, busy, onRespond, Modifier.align(Alignment.TopCenter).padding(top = safeInsets.calculateTopPadding() + 60.dp).widthIn(max = 290.dp))
             }
             return@BoxWithConstraints
         }
@@ -69,9 +87,11 @@ internal fun XiaojingPet(
         val petHeight = 126.dp
         val width = maxWidth
         val height = maxHeight
+        val safeTop = safeInsets.calculateTopPadding()
+        val safeBottom = safeInsets.calculateBottomPadding()
         val travelX = with(density) { (width - petWidth).coerceAtLeast(1.dp).toPx() }
-        val travelY = with(density) { (height - petHeight - 56.dp).coerceAtLeast(1.dp).toPx() }
-        val top = with(density) { 48.dp.toPx() }
+        val travelY = with(density) { (height - safeTop - safeBottom - petHeight - 56.dp).coerceAtLeast(1.dp).toPx() }
+        val top = with(density) { (safeTop + 48.dp).toPx() }
         val x = if (dock == -1) 0f else if (dock == 1) travelX else savedX * travelX
         val y = top + savedY * travelY
         val left = x < travelX / 2
@@ -91,11 +111,19 @@ internal fun XiaojingPet(
                 .coerceIn(0f, (width - bubbleWidth).toPx())
         }
         var bubbleHeight by remember { mutableIntStateOf(0) }
-        val bubbleY = (y - bubbleHeight - with(density) { 6.dp.toPx() }).coerceAtLeast(0f)
+        val bubbleY = (y - bubbleHeight - with(density) { 6.dp.toPx() }).coerceAtLeast(with(density) { safeTop.toPx() })
         val bubble = Modifier.offset { IntOffset(bubbleX.roundToInt(), bubbleY.roundToInt()) }
             .width(bubbleWidth).onSizeChanged { bubbleHeight = it.height }
-        if (pending != null) RequestCard(pending, busy, onRespond, bubble)
-        else if (state.speech.isNotEmpty() && !dragging) {
+        if (pending != null) {
+            RequestCard(pending, busy, onRespond, bubble)
+        } else if (state.mood == PetMood.THINK && !dragging && state.speech.isEmpty()) {
+            val thinkX = with(density) {
+                (x + if (left) 12.dp.toPx() else petWidth.toPx() - 78.dp.toPx())
+                    .coerceIn(8.dp.toPx(), (width - 78.dp).toPx())
+            }
+            val thinkY = (y - with(density) { 36.dp.toPx() }).coerceAtLeast(with(density) { safeTop.toPx() })
+            ThinkBubble(Modifier.offset { IntOffset(thinkX.roundToInt(), thinkY.roundToInt()) })
+        } else if (state.speech.isNotEmpty() && !dragging) {
             Surface(bubble, color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(13.dp), shadowElevation = 4.dp) {
                 Text(state.speech, Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                     style = MaterialTheme.typography.bodySmall)
@@ -105,6 +133,7 @@ internal fun XiaojingPet(
         Box(Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }.size(petWidth, petHeight)) {
             Image(
                 painterResource(sprite), contentDescription = "小鲸",
+                alignment = if (peek) Alignment.CenterEnd else Alignment.BottomCenter,
                 modifier = Modifier.fillMaxSize()
                     .semantics {
                         onClick("戳小鲸") { poke(); true }
@@ -249,13 +278,70 @@ internal fun EvaluationDetails(move: Move?, evaluation: PositionEvaluation?) {
 }
 
 @Composable
+private fun ThinkBubble(modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "thinkDots")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1050, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "phase",
+    )
+    Surface(
+        modifier = modifier,
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(50),
+        shadowElevation = 4.dp,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (i in 0..2) {
+                val dist = abs(phase - i).coerceAtMost(abs(phase - i - 3f)).coerceAtMost(abs(phase - i + 3f))
+                val active = (1f - dist).coerceIn(0f, 1f)
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .graphicsLayer {
+                            translationY = -active * 4f
+                            alpha = 0.35f + active * 0.65f
+                        }
+                        .clip(CircleShape)
+                        .background(Color(0xFF4C80F1))
+                )
+            }
+        }
+    }
+}
+
+@Composable
 internal fun AssistDialog(
     pet: PetState, suggestion: Move?, evaluation: PositionEvaluation?, canAnalyze: Boolean, busy: Boolean,
     canAccept: Boolean, gamePage: Boolean, dismiss: () -> Unit, analyze: () -> Unit, accept: () -> Unit,
 ) {
-    Box(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 14.dp, vertical = 54.dp)) {
-        Surface(Modifier.align(Alignment.TopEnd).widthIn(max = 310.dp), shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surface, shadowElevation = 8.dp) {
+    val backdropInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.14f))
+            .clickable(interactionSource = backdropInteraction, indication = null, onClick = dismiss)
+            .safeDrawingPadding()
+            .padding(horizontal = 14.dp, vertical = 54.dp)
+    ) {
+        Surface(
+            Modifier
+                .align(Alignment.TopEnd)
+                .widthIn(max = 310.dp)
+                .clickable(interactionSource = cardInteraction, indication = null, onClick = {}),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 8.dp,
+        ) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("小鲸 AI 辅助", Modifier.weight(1f), fontWeight = FontWeight.Bold)

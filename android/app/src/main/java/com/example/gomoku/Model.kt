@@ -10,6 +10,7 @@ data class GameUiState(
     val started: Boolean = false,
     val winner: Int? = null,
     val busy: Boolean = false,
+    val thinkingSeconds: Int = 0,
     val error: String? = null,
     val suggestion: Move? = null,
     val evaluation: PositionEvaluation? = null,
@@ -66,9 +67,13 @@ val Move.coord: String get() = "${'A' + c}${15 - r}"
 
 data class GamePreferences(
     val dark: Boolean = false,
+    val boardTheme: String = "wood",
     val showNumbers: Boolean = false,
+    val showCoords: Boolean = false,
+    val sound: Boolean = true,
     val showPet: Boolean = true,
     val banter: Boolean = true,
+    val proactive: Boolean = true,
 )
 
 data class PositionEvaluation(
@@ -119,7 +124,8 @@ internal object XiaojingRules {
     const val DRAW_REWARD_PLY = 20
     const val SHORT_RESIGN_PLY = 8
     const val LONG_GAME_PLY = 30
-    const val THINK_DELAY_MS = 260L
+    const val THINK_DELAY_MS = 450L
+    const val THINK_TIMER_THRESHOLD_SEC = 2
 
     val levels = listOf(
         AffinityLevel(1, 0, "陌生对手", 2, 100, 0.0, 0.9, 0.2),
@@ -140,6 +146,7 @@ data class PetState(
     val mood: PetMood = PetMood.IDLE,
     val speech: String = "",
     val bounce: Int = 0,
+    val resetDockSeq: Int = 0,
     val pending: PetRequest? = null,
 ) {
     val level: AffinityLevel get() = XiaojingRules.levels.last { points >= it.min }

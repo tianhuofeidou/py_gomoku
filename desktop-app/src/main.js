@@ -102,6 +102,10 @@ const state = {
   page: "game", // "game" | "records" | "settings" | "replay"
   replay: null,
   busy: false,
+  thinkingSeconds: 0,
+  thinkElapsedTimer: null,
+  gameGen: 0,
+  needsEngineReset: false,
   error: null,
   petMenuOpen: false,
   petMood: "idle", // "idle" | "think" | "smug" | "panic" | "dizzy"
@@ -235,14 +239,37 @@ function setPetMood(mood, revertMs = 0) {
   }
 }
 
+function updateStatusSubDom() {
+  const el = document.querySelector(".status-sub");
+  if (el && state.page === "game") {
+    el.textContent = gameResultText();
+  }
+}
+
 function scheduleThinkMood(delayMs = 450) {
   if (state.petThinkDelayTimer) clearTimeout(state.petThinkDelayTimer);
+  if (state.thinkElapsedTimer) clearInterval(state.thinkElapsedTimer);
+  state.thinkingSeconds = 0;
+  const startedAt = Date.now();
   state.petThinkDelayTimer = setTimeout(() => {
     state.petThinkDelayTimer = null;
     if (state.busy || state.replay?.busy) {
+      clearSpeech();
       setPetMood("think");
     }
   }, delayMs);
+  state.thinkElapsedTimer = setInterval(() => {
+    if (!state.busy && !state.replay?.busy) {
+      clearInterval(state.thinkElapsedTimer);
+      state.thinkElapsedTimer = null;
+      return;
+    }
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    if (sec >= 2 && sec !== state.thinkingSeconds) {
+      state.thinkingSeconds = sec;
+      updateStatusSubDom();
+    }
+  }, 250);
 }
 
 function clearThinkMood() {
@@ -250,6 +277,11 @@ function clearThinkMood() {
     clearTimeout(state.petThinkDelayTimer);
     state.petThinkDelayTimer = null;
   }
+  if (state.thinkElapsedTimer) {
+    clearInterval(state.thinkElapsedTimer);
+    state.thinkElapsedTimer = null;
+  }
+  state.thinkingSeconds = 0;
   if (state.petMood === "think") {
     setPetMood("idle");
   }
@@ -614,7 +646,10 @@ function gameResultText() {
     if (state.pendingRequest) {
       return state.pendingRequest.type === "undo" ? "小鲸想悔棋，等你回应…" : "小鲸提议和棋，等你回应…";
     }
-    if (state.busy) return state.mode === "ai" ? "小鲸思考中…" : "分析中…";
+    if (state.busy) {
+      const base = state.mode === "ai" ? "小鲸思考中…" : "分析中…";
+      return state.thinkingSeconds >= 2 ? `${base} (${state.thinkingSeconds}s)` : base;
+    }
     if (state.mode === "ai") return state.current === state.human ? "轮到你落子" : "小鲸思考中…";
     return `轮到${playerName(state.current)}方落子`;
   }
@@ -676,7 +711,10 @@ async function start() {
 }
 
 async function resetMatch(silent = false, stayOnPage = false) {
-  state.busy = true;
+  const gen = ++state.gameGen;
+  state.busy = false;
+  state.thinkingSeconds = 0;
+  state.needsEngineReset = true;
   state.error = null;
   state.moves = [];
   state.current = 1;
@@ -700,17 +738,24 @@ async function resetMatch(silent = false, stayOnPage = false) {
   state.lastBanterPly = -10;
   state.petMenuOpen = false;
   clearThinkMood();
+  clearSpeech();
+  setPetMood("idle");
   if (!stayOnPage) state.page = "game";
   render();
 
-  await call("reset", { humanPlayer: state.human });
-  state.busy = false;
-  setPetMood("idle");
-  render();
+  call("reset", { humanPlayer: state.human })
+    .then(() => {
+      if (state.gameGen === gen) state.needsEngineReset = false;
+    })
+    .catch(() => {});
 }
 
 async function startMatch() {
   if (state.busy || state.started || state.winner !== null) return;
+  if (state.needsEngineReset) {
+    await call("reset", { humanPlayer: state.human });
+    state.needsEngineReset = false;
+  }
   state.started = true;
   state.preStartClicks = 0;
   render();
@@ -819,7 +864,7 @@ function renderGame() {
           <button class="bottom-btn" data-action="resign" ${!state.moves.length || state.busy || state.pendingRequest || state.winner !== null ? "disabled" : ""}>认输</button>
           <button class="bottom-btn bottom-btn-start" data-action="start" ${state.started || state.busy || state.winner !== null ? "disabled" : ""}>开始</button>
           <button class="bottom-btn" data-action="draw" ${!state.moves.length || state.busy || state.pendingRequest || state.winner !== null ? "disabled" : ""}>求和</button>
-          <button class="bottom-btn" data-action="new" ${state.busy ? "disabled" : ""}>新局</button>
+          <button class="bottom-btn" data-action="new">新局</button>
         </div>
       </footer>
 
@@ -1372,7 +1417,7 @@ function attachPetDrag(el) {
     e.stopPropagation();
     state.petMenuOpen = !state.petMenuOpen;
     updatePetDom();
-    if (state.petMenuOpen) {
+    if (state.petMenuOpen && !state.busy && !state.replay?.busy) {
       const tier = getAffinityTier();
       if (state.page === "game" && !state.started) {
         speak(pickFresh(tier.lv <= 2
@@ -1504,6 +1549,11 @@ function attachPetDrag(el) {
     try { el.releasePointerCapture(e.pointerId); } catch (_) {}
 
     if (!moved) {
+      if (state.busy || state.replay?.busy) {
+        // 思考中戳小鲸不覆盖 THINK 动作与三点思考气泡，仅轻微 Q 弹
+        triggerPetBounce();
+        return;
+      }
       // Left-click = poke Xiaojing!
       pokeCount += 1;
       const tier = getAffinityTier();
@@ -1991,6 +2041,7 @@ async function respondProactiveRequest(accepted) {
     const snapshotMoves = state.moves.map(({ r, c, player }) => ({ r, c, player }));
     const prevAi = state.prevAiTurn;
     const aiPlayer = state.human === 1 ? 2 : 1;
+    const gen = state.gameGen;
     state.busy = true;
     scheduleThinkMood();
     render();
@@ -2000,6 +2051,7 @@ async function respondProactiveRequest(accepted) {
         throw new Error("no_prev_ai_move");
       }
       const undone = await call("undo", { humanPlayer: state.human, by: "ai" });
+      if (state.gameGen !== gen) return;
       state.moves = parseMoves(undone.moves);
       state.current = state.moves.length % 2 === 0 ? 1 : 2;
       state.winner = undone.winner ?? null;
@@ -2009,6 +2061,7 @@ async function respondProactiveRequest(accepted) {
         forbiddenRootMove: [prevAi.move.r, prevAi.move.c],
         tempScale: XIAOJING_RULES.proactiveUndoTempScale,
       });
+      if (state.gameGen !== gen) return;
       clearThinkMood();
       const retryEv = evalFromAnalyze(res, aiPlayer);
       if (retryEv.noAlternative || !retryEv.move) {
@@ -2042,10 +2095,12 @@ async function triggerAiMove() {
     render();
     return;
   }
+  const gen = state.gameGen;
   state.busy = true;
   scheduleThinkMood();
   render();
   const res = await call("analyze", { player: state.current });
+  if (state.gameGen !== gen) return;
   clearThinkMood();
   const ev = evalFromAnalyze(res, state.current);
   state.lastEval = ev;

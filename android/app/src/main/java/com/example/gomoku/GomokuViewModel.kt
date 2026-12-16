@@ -1,6 +1,9 @@
 package com.example.gomoku
 
 import android.app.Application
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.util.AtomicFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -43,6 +46,9 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     val pet = whale.asStateFlow()
 
     private var ready = false
+    private var activeJob: Job? = null
+    private var generation = 0L
+    private var needsNativeSync = false
     private var dialogue = DialogueHistory()
     private var speech: Job? = null
     private var pokeCount = 0
@@ -77,21 +83,31 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun newGame(mode: String = game.value.mode, human: Int = game.value.human, silent: Boolean = false) {
-        act("新局失败") {
-            reset(main, human)
-            game.value = GameUiState(mode = mode, human = human, started = false, busy = false)
-            whale.value = whale.value.copy(pending = null)
-            previousAi = null
-            rolled.clear()
-            undoCount = 0
-            drawOffers = 0
-            flatStreak = 0
-            usedAssist = false
-            zone = 0
-            stage = 0
-            lastBanter = -10
-            ready = true
-            mood(PetMood.IDLE)
+        val gen = ++generation
+        activeJob?.cancel()
+        activeJob = null
+        speech?.cancel()
+        needsNativeSync = true
+        game.value = GameUiState(mode = mode, human = human, started = false, busy = false, thinkingSeconds = 0)
+        whale.value = whale.value.copy(pending = null, mood = PetMood.IDLE, speech = "")
+        previousAi = null
+        rolled.clear()
+        undoCount = 0
+        drawOffers = 0
+        flatStreak = 0
+        usedAssist = false
+        zone = 0
+        stage = 0
+        lastBanter = -10
+        ready = true
+        save()
+        viewModelScope.launch {
+            try {
+                reset(main, human)
+                if (gen == generation) needsNativeSync = false
+            } catch (_: Exception) {
+                // 若旧搜索尚未释放锁或被取消，后续开局前会由 needsNativeSync 自动补做 reset
+            }
         }
     }
 
@@ -99,10 +115,50 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         val cur = game.value
         if (!ready || cur.busy || cur.started || cur.winner != null) return
         act("开局失败") {
-            game.value = cur.copy(started = true)
+            if (needsNativeSync) {
+                reset(main, cur.human)
+                needsNativeSync = false
+            }
+            game.value = game.value.copy(started = true)
             if (aiTurn()) ai()
             else if (cur.mode == "ai") newGameLine()
         }
+    }
+
+    fun resetPetPosition() {
+        whale.value = whale.value.copy(resetDockSeq = whale.value.resetDockSeq + 1)
+    }
+
+    fun clearRecords() {
+        history.value = emptyList()
+        save()
+    }
+
+    fun resetAffinity() {
+        dailyGain = 0
+        gainDay = ""
+        greetingDay = ""
+        replayDay = ""
+        replayRewards = 0
+        dialogue = DialogueHistory()
+        whale.value = whale.value.copy(points = Rules.INITIAL_AFFINITY)
+        save()
+    }
+
+    fun resetAllData() {
+        history.value = emptyList()
+        dailyGain = 0
+        gainDay = ""
+        greetingDay = ""
+        replayDay = ""
+        replayRewards = 0
+        dialogue = DialogueHistory()
+        prefs.value = GamePreferences()
+        whale.value = whale.value.copy(
+            points = Rules.INITIAL_AFFINITY,
+            resetDockSeq = whale.value.resetDockSeq + 1,
+        )
+        newGame("ai", 1, silent = true)
     }
 
     fun updatePreferences(change: (GamePreferences) -> GamePreferences) {
@@ -131,6 +187,11 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (!canPlay() || before.moves.any { it.r == r && it.c == c }) return
         act("落子失败") {
+            if (needsNativeSync) {
+                reset(main, before.human)
+                restore(main, before.moves)
+                needsNativeSync = false
+            }
             val move = Move(r, c, before.current)
             commit(move)
             if (before.mode == "ai" && before.suggestion == move) usedAssist = true
@@ -301,7 +362,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         game.value = game.value.copy(evaluation = ev)
         val tier = level
         val ply = before.moves.size
-        if (ev.hasValidScore && ev.move != null) {
+        if (prefs.value.proactive && ev.hasValidScore && ev.move != null) {
             val prev = previousAi
             if (ply >= Rules.MIN_AI_UNDO_PLY && prev?.hasOtherNonLosingCandidate == true &&
                 prev.move == before.moves.getOrNull(ply - 2) &&
@@ -485,6 +546,11 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
 
     fun poke() {
         if (whale.value.pending != null || !ready) return
+        if (game.value.busy || replayPage.value?.busy == true) {
+            // 思考中戳小鲸不覆盖 THINK 动作与思考气泡，仅给轻微弹跳反馈
+            bounce()
+            return
+        }
         if (++pokeCount == 4) {
             pokeCount = 0
             speak(Lines.pokeAngry, PetMood.PANIC, 3600)
@@ -495,7 +561,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun shake() {
-        if (!ready) return
+        if (!ready || game.value.busy || replayPage.value?.busy == true) return
         affinity(-1)
         speak(Lines.shake, PetMood.DIZZY)
         bounce()
@@ -503,6 +569,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun openAssist() {
+        if (game.value.busy || replayPage.value?.busy == true) return
         val local = (replayPage.value?.record?.mode ?: game.value.mode) != "ai"
         speak(when {
             local -> Lines.assistOpenLocal
@@ -574,16 +641,21 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun act(label: String, operation: suspend () -> Unit) {
         if (game.value.busy || replayPage.value?.busy == true) return
-        game.value = game.value.copy(busy = true, error = null)
-        viewModelScope.launch {
+        val gen = generation
+        game.value = game.value.copy(busy = true, thinkingSeconds = 0, error = null)
+        activeJob = viewModelScope.launch {
             try {
                 operation()
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                game.value = game.value.copy(error = "$label：${error.message ?: "未知错误"}")
+                if (gen == generation) {
+                    game.value = game.value.copy(error = "$label：${error.message ?: "未知错误"}")
+                }
             } finally {
-                game.value = game.value.copy(busy = false)
-                save()
+                if (gen == generation) {
+                    game.value = game.value.copy(busy = false, thinkingSeconds = 0)
+                    save()
+                }
             }
         }
     }
@@ -609,6 +681,45 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         applyBoard(native {
             NativeBridge.request(main, "move") { put("r", move.r).put("c", move.c).put("player", move.player) }
         })
+        if (prefs.value.sound) playStoneSound()
+    }
+
+    private fun playStoneSound() {
+        viewModelScope.launch(Dispatchers.Default) {
+            runCatching {
+                val sampleRate = 22050
+                val samples = (sampleRate * 0.042).toInt()
+                val pcm = ShortArray(samples) { i ->
+                    val t = i.toDouble() / sampleRate
+                    val env = exp(-t * 95.0)
+                    val tone = kotlin.math.sin(2.0 * Math.PI * 520.0 * t) * 0.65 +
+                        kotlin.math.sin(2.0 * Math.PI * 1180.0 * t) * 0.35
+                    (tone * env * 14000.0).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_GAME)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(sampleRate)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(pcm.size * 2)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .build()
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                delay(70)
+                track.stop()
+                track.release()
+            }
+        }
     }
 
     private fun applyBoard(response: JSONObject) {
@@ -620,16 +731,32 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     private suspend fun evaluate(
         session: String, player: Int, forbidden: Pair<Int, Int>? = null, scale: Double = 1.0,
     ): PositionEvaluation {
+        val gen = generation
+        val startedAt = System.currentTimeMillis()
         val timer = viewModelScope.launch {
             delay(Rules.THINK_DELAY_MS)
-            whale.value = whale.value.copy(mood = PetMood.THINK)
+            if (gen == generation) {
+                speech?.cancel()
+                whale.value = whale.value.copy(mood = PetMood.THINK, speech = "")
+            }
+            while (gen == generation) {
+                val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000L).toInt()
+                if (elapsedSec >= Rules.THINK_TIMER_THRESHOLD_SEC && game.value.thinkingSeconds != elapsedSec) {
+                    game.value = game.value.copy(thinkingSeconds = elapsedSec)
+                }
+                delay(250L)
+            }
         }
         val response = try {
             native { NativeBridge.analyze(session, player, forbidden, scale) }
         } finally {
             timer.cancel()
-            if (whale.value.mood == PetMood.THINK) whale.value = whale.value.copy(mood = PetMood.IDLE)
+            if (gen == generation) {
+                game.value = game.value.copy(thinkingSeconds = 0)
+                if (whale.value.mood == PetMood.THINK) whale.value = whale.value.copy(mood = PetMood.IDLE)
+            }
         }
+        if (gen != generation) throw CancellationException("对局已重置，丢弃旧思考结果")
         return response.toEvaluation(player, game.value.human)
     }
 
@@ -641,8 +768,16 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
                 record.getInt("humanPlayer"), record.getInt("winner"), record.getJSONArray("moves").toMoves())
         }
         val appearance = root.optJSONObject("preferences") ?: JSONObject()
-        prefs.value = GamePreferences(appearance.optBoolean("dark"), appearance.optBoolean("showNumbers"),
-            appearance.optBoolean("showPet", true), appearance.optBoolean("banter", true))
+        prefs.value = GamePreferences(
+            dark = appearance.optBoolean("dark"),
+            boardTheme = appearance.optString("boardTheme", "wood").ifBlank { "wood" },
+            showNumbers = appearance.optBoolean("showNumbers"),
+            showCoords = appearance.optBoolean("showCoords"),
+            sound = appearance.optBoolean("sound", true),
+            showPet = appearance.optBoolean("showPet", true),
+            banter = appearance.optBoolean("banter", true),
+            proactive = appearance.optBoolean("proactive", true),
+        )
         val affinity = root.optJSONObject("affinity") ?: JSONObject()
         whale.value = whale.value.copy(points = affinity.optInt("points", Rules.INITIAL_AFFINITY).coerceIn(0, 100))
         dailyGain = affinity.optInt("dailyGain")
@@ -691,8 +826,15 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
                 put(JSONObject().put("id", record.id).put("at", record.at).put("mode", record.mode)
                     .put("humanPlayer", record.humanPlayer).put("winner", record.winner).put("moves", record.moves.toJson()))
             } })
-            .put("preferences", JSONObject().put("dark", appearance.dark).put("showNumbers", appearance.showNumbers)
-                .put("showPet", appearance.showPet).put("banter", appearance.banter))
+            .put("preferences", JSONObject()
+                .put("dark", appearance.dark)
+                .put("boardTheme", appearance.boardTheme)
+                .put("showNumbers", appearance.showNumbers)
+                .put("showCoords", appearance.showCoords)
+                .put("sound", appearance.sound)
+                .put("showPet", appearance.showPet)
+                .put("banter", appearance.banter)
+                .put("proactive", appearance.proactive))
             .put("affinity", JSONObject().put("points", whale.value.points).put("dailyGain", dailyGain)
                 .put("gainDay", gainDay).put("greetingDay", greetingDay)
                 .put("replayDay", replayDay).put("replayRewards", replayRewards))
