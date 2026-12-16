@@ -148,10 +148,17 @@ private fun ColumnScope.GameContent(
         game.winner != null && game.mode == "ai" -> if (game.winner == game.human) "你赢了" else "小鲸获胜"
         game.winner != null -> "${side(game.winner)}方获胜"
         !game.started -> "点击下方「开始」开局"
-        pet.pending != null -> "等待你回应小鲸"
+        pet.pending != null -> when (pet.pending.type) {
+            PetRequestType.UNDO -> "小鲸想悔棋，等你回应…"
+            PetRequestType.RESIGN -> "小鲸想认输，等你回应…"
+            PetRequestType.DRAW -> "小鲸提议和棋，等你回应…"
+        }
         game.busy -> {
-            val base = if (game.mode == "ai" && game.current != game.human) "小鲸正在思考…" else "处理中…"
-            if (game.thinkingSeconds >= XiaojingRules.THINK_TIMER_THRESHOLD_SEC) "$base (${game.thinkingSeconds}s)" else base
+            if (game.dizzyHolding) "小鲸被你甩晕了，缓神中…"
+            else {
+                val base = if (game.mode == "ai" && game.current != game.human) "小鲸正在思考…" else "处理中…"
+                if (game.thinkingSeconds >= XiaojingRules.THINK_TIMER_THRESHOLD_SEC) "$base (${game.thinkingSeconds}s)" else base
+            }
         }
         game.mode == "ai" && game.current != game.human -> "轮到小鲸"
         game.mode == "ai" -> "轮到你落子"
@@ -165,17 +172,17 @@ private fun ColumnScope.GameContent(
                 Text(status, color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall)
             }
             if (game.mode == "ai") {
-                Pill("你执${side(game.human)} ⇄", onClick = if (!game.busy) ({ model.newGame("ai", if (game.human == 1) 2 else 1, silent = true) }) else null)
+                Pill("你执${side(game.human)} ⇄", onClick = if (!game.busy) ({ model.switchSide(if (game.human == 1) 2 else 1) }) else null)
             } else {
                 Pill("${side(game.current)}方落子")
             }
             Pill(if (game.mode == "ai") "人机对弈 ⇄" else "人人对弈 ⇄", gold = true,
-                onClick = if (!game.busy) ({ model.newGame(if (game.mode == "ai") "local" else "ai", game.human, silent = true) }) else null)
+                onClick = if (!game.busy) ({ model.switchMode(if (game.mode == "ai") "local" else "ai") }) else null)
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
         BoardCanvas(
-            game.board, game.moves, game.suggestion, model.canPlay() || !game.started, preferences.dark, model::place,
+            game.board, game.moves, game.suggestion, model.canPlay() || !game.started || game.winner != null, preferences.dark, model::place,
             Modifier.size(minOf(maxWidth, maxHeight)), showNumbers = preferences.showNumbers,
             boardTheme = preferences.boardTheme, showCoords = preferences.showCoords,
         )
@@ -224,14 +231,14 @@ private fun SettingsContent(game: GameUiState, prefs: GamePreferences, model: Go
         }
         WarmCard(Modifier.fillMaxWidth()) {
             Text("棋盘与音效", fontWeight = FontWeight.Bold)
-            Choice("界面主题", "浅色", "深色", prefs.dark) { value -> model.updatePreferences { it.copy(dark = value) } }
+            Choice("界面主题", "浅色", "深色", prefs.dark) { value -> model.setDarkTheme(value) }
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("棋盘样式", style = MaterialTheme.typography.bodyMedium)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     for ((key, label) in listOf("wood" to "经典木纹", "walnut" to "胡桃木", "bamboo" to "竹韵清雅")) {
                         FilterChip(
                             selected = prefs.boardTheme == key,
-                            onClick = { model.updatePreferences { it.copy(boardTheme = key) } },
+                            onClick = { model.setBoardTheme(key) },
                             label = { Text(label) },
                         )
                     }

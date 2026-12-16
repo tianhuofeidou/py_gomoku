@@ -141,7 +141,7 @@ void test_d34_game_35_and_symmetry() {
     check(search->sw()[d11.first][d11.second] == 3,
           "D11 raw subclass in white state table must stay 3");
 
-    const auto [reason, points] = tactical_candidates(*search, board, WHITE);
+    const auto [reason, points] = tactical_candidates(*search, board, WHITE, true);
     check(reason == "opp-vcf", "game 35 must yield opp-vcf after d34 downgrade");
     // E10 兼防不再排除共同防点和其他有效冲四入口。
     const std::array<Point, 4> expected{e10, rc("E6"), rc("E4"), rc("F5")};
@@ -165,7 +165,7 @@ void test_d34_game_35_and_symmetry() {
     }
     // 旋转公式 (r,c)->(c,14-r)。
     const auto [rotated_reason, rotated_points] =
-        tactical_candidates(*rotated_search, rotated, BLACK);
+        tactical_candidates(*rotated_search, rotated, BLACK, true);
     check(rotated_reason == "opp-vcf", "rotated game must keep opp-vcf");
     check(rotated_points.size() == expected.size(), "rotated defense count");
     for (auto p : expected)
@@ -270,7 +270,7 @@ void test_vcf_proof_and_root_proof() {
                 check(!vcf_proof(*search, board, player).has_value(),
                       "expired competition deadline stops proven VCF attack");
                 const auto [expired_reason, expired_points] =
-                    tactical_candidates(*search, board, player, false);
+                    tactical_candidates(*search, board, player, true);
                 check(expired_reason == "opp-vcf" && weight_at(expired_points, g8).has_value(),
                       "deadline retains the original threat and unresolved G8");
                 check(before.matches(*search, board), "expired VCF restores board and tables");
@@ -544,12 +544,12 @@ void test_forcing_unblock_start_is_kept_with_real_move() {
         }
         const Snapshot before = Snapshot::take(*search, board);
         const int player = swap ? WHITE : BLACK;
-        // 截止时保留 I11，但不能继续求出 J12、I10，也不能把未决入口判成无解。
+        // 截止时保留 I11，但不能继续求出 J12、I10，也不能把未决入口判成无解（仅 root=true 触发 relief）。
         {
             DeepSearch timed(*search);
             auto turn = timed.competition_turn(DeepSearch::monotonic_now(), 0.0);
             VcfPlan partial;
-            const auto [reason, pending] = tactical_candidates(*search, board, player, false, &partial);
+            const auto [reason, pending] = tactical_candidates(*search, board, player, true, &partial);
             const Point start = rc("I11");
             check(reason == "opp-vcf" && weight_at(pending, start).has_value(),
                   "expired K5 retains the unresolved I11 defense");
@@ -557,8 +557,16 @@ void test_forcing_unblock_start_is_kept_with_real_move() {
                   "expired K5 must not extend I11 to J12");
             check(before.matches(*search, board), "expired K5 restores board and state");
         }
+        // 非根节点不再触发 relief()，避免深搜内部节点发生 VCF 续冲组合爆炸。
+        {
+            VcfPlan non_root_plan;
+            const auto [nr_reason, nr_points] = tactical_candidates(*search, board, player, false, &non_root_plan);
+            check(nr_reason == "opp-vcf" && !non_root_plan,
+                  "non-root tactical_candidates must skip VcfSolver::relief");
+            check(before.matches(*search, board), "non-root call restores board and state");
+        }
         VcfPlan plan;
-        const auto [reason, points] = tactical_candidates(*search, board, player, false, &plan);
+        const auto [reason, points] = tactical_candidates(*search, board, player, true, &plan);
         check(reason == "opp-vcf", "K5 must be a defense position");
         const Point expected = rc("I11");
         auto follow = [&](Point move) {
@@ -573,25 +581,6 @@ void test_forcing_unblock_start_is_kept_with_real_move() {
               "forcing unblock must preserve the real I11 starting move");
         check(before.matches(*search, board),
               "forcing unblock proof must restore board and state tables");
-        DeepSearch deep(*search);
-        deep.set_temperature(1.0);
-        deep.rank_candidates(board, {{expected, 100.0}}, player);
-        auto node = deep.tree_root;
-        int depth = 0;
-        for (auto move : {"I11", "J12", "I10", "I8"}) {
-            const auto [r, c] = rc(move);
-            const MoveKey key{r, c, depth % 2 ? 3 - player : player};
-            if (!node || !node->children.count(key)) {
-                check(false, "missing actual prefix node");
-                break;
-            }
-            node = node->children.at(key);
-            check(node->tactical_count == ++depth, "each actual move counts once");
-            if (depth < 3) check(node->children.size() == 1, "prefix must be single-line");
-        }
-        const auto [dr, dc] = rc("D7");
-        check(node && node->children.count({dr, dc, player}), "D7 missing after I8");
-        check(before.matches(*search, board), "prefix search must roll back");
         const int defender = swap ? WHITE : BLACK;
         play_token(*search, board, "I11", defender);
         const auto [reply_reason, reply_points] =
@@ -600,7 +589,7 @@ void test_forcing_unblock_start_is_kept_with_real_move() {
               "real I11 position must generate forced J12 response");
         play_token(*search, board, "J12", 3 - defender);
         const auto [continuation_reason, continuation_points] =
-            tactical_candidates(*search, board, defender);
+            tactical_candidates(*search, board, defender, true);
         check(continuation_reason == "opp-vcf"
                   && weight_at(continuation_points, rc("I10")).has_value(),
               "after J12 the real continuation must generate black I10");

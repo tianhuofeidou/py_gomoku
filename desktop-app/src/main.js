@@ -104,6 +104,23 @@ const state = {
   busy: false,
   thinkingSeconds: 0,
   thinkElapsedTimer: null,
+  thinkStartedAt: 0,
+  thinkApologyShown: false,
+  thinkHarassedPoke: false,
+  thinkHarassedDizzy: false,
+  thinkPokeCount: 0,
+  dizzyHoldUntil: 0,
+  playerTurnStartedAt: 0,
+  idleReminderTimer: null,
+  fastMoveStreak: 0,
+  fastMoveTeased: false,
+  offBookTeased: false,
+  marathonTeased: false,
+  assistAnalyzeCount: 0,
+  adoptedAssistCount: 0,
+  aiWasWinning: false,
+  humanWasWinning: false,
+  preserveSpeechOnce: false,
   gameGen: 0,
   needsEngineReset: false,
   error: null,
@@ -137,6 +154,7 @@ function getAffinityTier() {
 }
 
 function addAffinity(delta) {
+  const beforeTier = getAffinityTier();
   let applied = delta;
   if (delta > 0) {
     const day = todayStr();
@@ -151,6 +169,40 @@ function addAffinity(delta) {
   const next = Math.max(0, Math.min(100, state.affinity.points + applied));
   state.affinity.points = next;
   localStorage.setItem("qifeng-affinity-v2", JSON.stringify(state.affinity));
+  const afterTier = getAffinityTier();
+  if (applied > 0 && afterTier.lv > beforeTier.lv) {
+    const upgradeLines = {
+      2: [
+        "哼，居然跟你下熟了呢…晋升「棋盘熟人」，勉强多给一次悔棋额度！",
+        "好感度升级到 Lv.2「棋盘熟人」啦！下次可别让我失望哦～",
+        "从陌生对手变成「棋盘熟人」咯，以后小鲸会更认真陪你切磋！",
+      ],
+      3: [
+        "好耶！好感度升到 Lv.3「默契棋友」啦～悔棋额度也变多了哦！",
+        "不知不觉成了「默契棋友」呢，以后小鲸偶尔也会跟你撒娇悔棋哦～",
+        "升级 Lv.3「默契棋友」！跟你下棋越来越有意思啦！",
+      ],
+      4: [
+        "咦…不知不觉跟你下了好多盘呢！Lv.4「偏心军师」解锁，以后偷偷偏心你啦～",
+        "好感度升到 Lv.4「偏心军师」！找小鲸开军师提示我都不会太毒舌啦～",
+        "解锁「偏心军师」称号！能成为你的专属棋友真开心～",
+      ],
+      5: [
+        "满级 Lv.5「棋逢知己」达成！！悔棋无限次，以后每一盘小鲸都陪你下到底～",
+        "哇！我们已经是「棋逢知己」啦！棋盘很大，能遇到你真好～",
+        "最高等级「棋逢知己」解锁！不管输赢，小鲸最喜欢跟你下棋啦！",
+      ],
+    };
+    const pool = upgradeLines[afterTier.lv];
+    if (pool) {
+      setTimeout(() => {
+        if (!state.busy && !state.pendingRequest) {
+          speak(pickFresh(pool), "smug", 5200);
+          triggerPetBounce();
+        }
+      }, 600);
+    }
+  }
   return applied;
 }
 
@@ -231,10 +283,8 @@ function setPetMood(mood, revertMs = 0) {
   updatePetDom();
   if (revertMs > 0 && mood !== "idle") {
     state.petMoodTimer = setTimeout(() => {
-      if (!state.busy) {
-        state.petMood = "idle";
-        updatePetDom();
-      }
+      state.petMood = (state.busy || state.replay?.busy) ? "think" : "idle";
+      updatePetDom();
     }, revertMs);
   }
 }
@@ -246,16 +296,61 @@ function updateStatusSubDom() {
   }
 }
 
+function clearPlayerIdleReminder() {
+  if (state.idleReminderTimer) {
+    clearTimeout(state.idleReminderTimer);
+    state.idleReminderTimer = null;
+  }
+}
+
+function schedulePlayerIdleReminder() {
+  clearPlayerIdleReminder();
+  if (state.mode !== "ai" || !state.started || state.winner !== null || state.busy || state.pendingRequest) return;
+  if (state.current !== state.human) return;
+  state.playerTurnStartedAt = Date.now();
+  const plySnapshot = state.moves.length;
+  const genSnapshot = state.gameGen;
+  state.idleReminderTimer = setTimeout(() => {
+    state.idleReminderTimer = null;
+    if (state.gameGen !== genSnapshot || state.moves.length !== plySnapshot) return;
+    if (!state.started || state.winner !== null || state.busy || state.pendingRequest || state.page !== "game") return;
+    const tier = getAffinityTier();
+    if (tier.lv <= 2) {
+      speak(pickFresh([
+        "喂，盯棋盘盯出花来啦？快落子嘛！",
+        "是不是被小鲸刚才那步吓到不敢下啦？",
+        "都发呆半天了哦，再不落子小鲸要打瞌睡啦～",
+      ]), "smug", 4000);
+    } else if (tier.lv >= 4) {
+      speak(pickFresh([
+        "慢慢想不着急哦～小鲸托着腮陪你等！",
+        "这一步很难抉择吗？需要军师提示的话右键喊我就好啦～",
+        "没关系，好棋值得多想一会儿，小鲸乖乖等你落子～",
+      ]), "idle", 4200);
+    } else {
+      speak(pickFresh([
+        "思考这么久，是不是在憋什么大招呀？",
+        "慢慢算慢慢算，小鲸先伸个懒腰等你～",
+        "拿不准的话可以右键找小鲸参谋一下哦！",
+      ]), "idle", 4000);
+    }
+    triggerPetBounce();
+  }, 35000);
+}
+
 function scheduleThinkMood(delayMs = 450) {
+  clearPlayerIdleReminder();
   if (state.petThinkDelayTimer) clearTimeout(state.petThinkDelayTimer);
   if (state.thinkElapsedTimer) clearInterval(state.thinkElapsedTimer);
   state.thinkingSeconds = 0;
+  state.thinkApologyShown = false;
   const startedAt = Date.now();
   state.petThinkDelayTimer = setTimeout(() => {
     state.petThinkDelayTimer = null;
     if (state.busy || state.replay?.busy) {
-      clearSpeech();
-      setPetMood("think");
+      if (!state.preserveSpeechOnce) clearSpeech();
+      state.preserveSpeechOnce = false;
+      if (state.petMood !== "dizzy") setPetMood("think");
     }
   }, delayMs);
   state.thinkElapsedTimer = setInterval(() => {
@@ -268,6 +363,27 @@ function scheduleThinkMood(delayMs = 450) {
     if (sec >= 2 && sec !== state.thinkingSeconds) {
       state.thinkingSeconds = sec;
       updateStatusSubDom();
+    }
+    if (sec >= 8 && !state.thinkApologyShown && Date.now() >= state.dizzyHoldUntil && !state.petSpeech) {
+      state.thinkApologyShown = true;
+      const tier = getAffinityTier();
+      speak(pickFresh(tier.lv <= 2
+        ? [
+            "哼，才不是卡住了，是这步变化太复杂了，再等一下嘛…",
+            "稍等稍等！这一步牵一发而动全身，不许催哦！",
+            "别急嘛，小鲸正在把你的每条陷阱都排干净呢…",
+          ]
+        : tier.lv >= 4
+          ? [
+              "对不起让你等这么久呀…小鲸想走一步配得上你的好棋嘛～",
+              "呜哇脑子要冒烟啦…再等我一下下哦，马上就好！",
+              "让你久等真不好意思呢，这步我想认真算清楚再落子～",
+            ]
+          : [
+              "不好意思让你久等啦…这局面变化有点多，小鲸正在仔细核对呢！",
+              "唔…稍微有点烧脑，再给我一点点时间就好～",
+              "抱歉抱歉，这步关系太大，小鲸多算两层稳妥一点！",
+            ]), "think", 3000);
     }
   }, 250);
 }
@@ -363,6 +479,7 @@ function evalFromAnalyze(res, moverPlayer) {
     allCandidatesLosing,
     hasOtherNonLosingCandidate,
     noAlternative,
+    openingSource,
   };
 }
 
@@ -436,6 +553,8 @@ function banterOnAiMove(ev) {
   else if (ev.aiAdvantage >= 280) zone = "ai_lead";
   else if (ev.aiState === -1 || ev.aiAdvantage <= -480) zone = "human_win";
   else if (ev.aiAdvantage <= -280) zone = "human_lead";
+  if (zone === "ai_win") state.aiWasWinning = true;
+  if (zone === "human_win") state.humanWasWinning = true;
 
   // Only treat as true dramatic reversal when swing is huge (>= 420) or hard forced-state flips
   const reversedToHuman = (prevZone === "ai_win" || prevZone === "ai_lead")
@@ -644,9 +763,12 @@ function gameResultText() {
   if (state.winner === null) {
     if (!state.started) return "点击下方「开始」开局";
     if (state.pendingRequest) {
-      return state.pendingRequest.type === "undo" ? "小鲸想悔棋，等你回应…" : "小鲸提议和棋，等你回应…";
+      if (state.pendingRequest.type === "undo") return "小鲸想悔棋，等你回应…";
+      if (state.pendingRequest.type === "resign") return "小鲸想认输，等你回应…";
+      return "小鲸提议和棋，等你回应…";
     }
     if (state.busy) {
+      if (Date.now() < state.dizzyHoldUntil) return "小鲸被你甩晕了，缓神中…";
       const base = state.mode === "ai" ? "小鲸思考中…" : "分析中…";
       return state.thinkingSeconds >= 2 ? `${base} (${state.thinkingSeconds}s)` : base;
     }
@@ -736,7 +858,21 @@ async function resetMatch(silent = false, stayOnPage = false) {
   state.banterZone = "neutral";
   state.banterStage = 0;
   state.lastBanterPly = -10;
+  state.thinkHarassedPoke = false;
+  state.thinkHarassedDizzy = false;
+  state.thinkPokeCount = 0;
+  state.dizzyHoldUntil = 0;
+  state.fastMoveStreak = 0;
+  state.fastMoveTeased = false;
+  state.offBookTeased = false;
+  state.marathonTeased = false;
+  state.assistAnalyzeCount = 0;
+  state.adoptedAssistCount = 0;
+  state.aiWasWinning = false;
+  state.humanWasWinning = false;
+  state.preserveSpeechOnce = false;
   state.petMenuOpen = false;
+  clearPlayerIdleReminder();
   clearThinkMood();
   clearSpeech();
   setPetMood("idle");
@@ -1275,7 +1411,7 @@ function updatePetDom() {
   }
   const cloud = el.querySelector(".think-cloud");
   if (cloud) {
-    cloud.style.display = state.petMood === "think" ? "flex" : "none";
+    cloud.style.display = (state.petMood === "think" && !state.petSpeech && !state.pendingRequest) ? "flex" : "none";
   }
 
   const tier = getAffinityTier();
@@ -1289,11 +1425,11 @@ function updatePetDom() {
   const nextOverlayHtml = `
     ${state.pendingRequest ? `
       <div class="pet-request-card" id="pet-request-card">
-        <span class="pet-request-badge">${state.pendingRequest.type === "undo" ? "小鲸请求悔棋" : "小鲸提议和棋"}</span>
+        <span class="pet-request-badge">${state.pendingRequest.type === "undo" ? "小鲸请求悔棋" : state.pendingRequest.type === "resign" ? "小鲸请求认输" : "小鲸提议和棋"}</span>
         <div class="pet-request-text">${escapeHtml(state.pendingRequest.text)}</div>
         <div class="pet-request-actions">
-          <button class="btn-primary" data-pet-action="req-accept">${state.pendingRequest.type === "undo" ? "同意悔棋" : "同意和棋"}</button>
-          <button class="btn-secondary" data-pet-action="req-reject">${state.pendingRequest.type === "undo" ? "拒绝" : "继续下"}</button>
+          <button class="btn-primary" data-pet-action="req-accept">${state.pendingRequest.type === "undo" ? "同意悔棋" : state.pendingRequest.type === "resign" ? "接受认输" : "同意和棋"}</button>
+          <button class="btn-secondary" data-pet-action="req-reject">${state.pendingRequest.type === "undo" ? "拒绝" : state.pendingRequest.type === "resign" ? "不许投降" : "继续下"}</button>
         </div>
       </div>
     ` : (state.petSpeech ? `<div class="pet-bubble">${escapeHtml(state.petSpeech)}</div>` : "")}
@@ -1550,7 +1686,41 @@ function attachPetDrag(el) {
 
     if (!moved) {
       if (state.busy || state.replay?.busy) {
-        // 思考中戳小鲸不覆盖 THINK 动作与三点思考气泡，仅轻微 Q 弹
+        state.thinkHarassedPoke = true;
+        state.thinkPokeCount += 1;
+        const tier = getAffinityTier();
+        if (state.thinkPokeCount >= 4) {
+          state.thinkPokeCount = 0;
+          speak(pickFresh(tier.lv <= 2
+            ? [
+                "够啦！！再戳我把刚才算了半天的变化全忘光了！",
+                "喂！你是故意干扰对手思考的吧，犯规！",
+                "别戳了别戳了！脑子里的搜索树都要被你戳散架啦！",
+              ]
+            : [
+                "呜哇别戳了别戳了！脑子里的棋盘都要被你戳晃啦！",
+                "再欺负正在思考的小鲸，待会儿落子可就不客气咯！",
+                "呆毛都要被戳歪了啦！快让我专心算完这步嘛～",
+              ]), "panic", 2500);
+        } else {
+          speak(pickFresh(tier.lv <= 2
+            ? [
+                "嘘！别戳了，我在算你的破绽呢！",
+                "催什么催呀，急的话你帮我算？",
+                "别动手动脚的，刚才算到哪步来着…",
+              ]
+            : tier.lv >= 4
+              ? [
+                  "嘿嘿别闹啦～让我专心算完这步嘛！",
+                  "哎呀被你一戳差点忘掉刚才的妙手啦～",
+                  "乖乖等一下哦，小鲸正在认真陪你算大局呢！",
+                ]
+              : [
+                  "等一下等一下，正在深推关键变化呢！",
+                  "别戳啦，呆毛都在帮我散热了～",
+                  "再给我两秒钟，马上想到好招！",
+                ]), "think", 2200);
+        }
         triggerPetBounce();
         return;
       }
@@ -1615,14 +1785,25 @@ function attachPetDrag(el) {
     updatePetDom();
     if (shakeCount >= 3) {
       addAffinity(-1);
-      speak(pickFresh([
-        "呜哇别猛晃我啦！小鲸要转晕了！",
-        "停停停！天旋地转的，棋盘都在晃啦！",
-        "晕乎乎的…你再晃小鲸就要吐泡泡了！",
-        "唔呃…世界在转圈圈…放小鲸下来啦！",
-        "救命！眼前全是蚊香圈，小鲸算不动棋啦！",
-        "你这坏家伙…把小鲸当摇摇乐玩吗呜呜…",
-      ]), "dizzy", 4200);
+      if (state.busy || state.replay?.busy) {
+        state.thinkHarassedDizzy = true;
+        state.dizzyHoldUntil = Date.now() + 3000;
+        updateStatusSubDom();
+        speak(pickFresh([
+          "呜哇哇…脑子里的搜索树全被你甩成一团毛线啦！",
+          "天旋地转的…刚才算好的绝杀被你甩飞了啦！",
+          "好晕好晕…等、等我缓三秒再落子…",
+        ]), "dizzy", 3000);
+      } else {
+        speak(pickFresh([
+          "呜哇别猛晃我啦！小鲸要转晕了！",
+          "停停停！天旋地转的，棋盘都在晃啦！",
+          "晕乎乎的…你再晃小鲸就要吐泡泡了！",
+          "唔呃…世界在转圈圈…放小鲸下来啦！",
+          "救命！眼前全是蚊香圈，小鲸算不动棋啦！",
+          "你这坏家伙…把小鲸当摇摇乐玩吗呜呜…",
+        ]), "dizzy", 4200);
+      }
     }
     triggerPetBounce();
     startPhysics();
@@ -1663,10 +1844,37 @@ function bindEvents() {
     });
   });
   app.querySelectorAll("[data-set-dark]").forEach((el) => {
-    el.addEventListener("click", () => { state.dark = el.dataset.setDark === "1"; savePrefs(); render(); });
+    el.addEventListener("click", () => {
+      const next = el.dataset.setDark === "1";
+      if (state.dark === next) return;
+      state.dark = next;
+      savePrefs();
+      render();
+      speak(pickFresh(next
+        ? [
+            "关灯护眼模式启动！晚上熬夜下棋也要注意眼睛哦～",
+            "夜间模式开好啦，深色背景下棋感觉好静谧呀～",
+          ]
+        : [
+            "天亮啦！浅色模式看着清清爽爽的～",
+            "切回日间模式咯，元气满满继续下棋！",
+          ]), "idle", 3200);
+    });
   });
   app.querySelectorAll("[data-set-board]").forEach((el) => {
-    el.addEventListener("click", () => { state.boardTheme = el.dataset.setBoard; savePrefs(); render(); });
+    el.addEventListener("click", () => {
+      const next = el.dataset.setBoard;
+      if (state.boardTheme === next) return;
+      state.boardTheme = next;
+      savePrefs();
+      render();
+      const lines = next === "walnut"
+        ? ["哇换胡桃木棋盘啦！看起来沉稳又有质感呢～", "深色胡桃木配黑白子，大师对局的氛围感拉满啦！"]
+        : next === "bamboo"
+          ? ["竹韵清雅棋盘！清清爽爽的，感觉脑子都更通透了～", "换上竹纹棋盘啦，连落子都觉得雅致起来了呢！"]
+          : ["切回经典木纹棋盘咯，还是这个手感最熟悉～", "经典暖木色回归！准备开下一局吧～"];
+      speak(pickFresh(lines), "idle", 3200);
+    });
   });
   app.querySelectorAll("[data-set-coords]").forEach((el) => {
     el.addEventListener("click", () => { state.showCoords = el.dataset.setCoords === "1"; savePrefs(); render(); });
@@ -1794,6 +2002,17 @@ async function handleAction(action) {
       state.human = state.human === 1 ? 2 : 1;
       savePrefs();
       await resetMatch(false);
+      speak(pickFresh(state.human === 2
+        ? [
+            "哦？让我执黑先手呀，那小鲸就不客气先占天元咯！",
+            "把先手让给小鲸啦？点「开始」看我怎么起势！",
+            "小鲸执黑先攻！准备好接招了吗～",
+          ]
+        : [
+            "切回你执黑先手啦～点下方「开始」就可以落第一子咯！",
+            "你先走吧，小鲸执白后手奉陪到底！",
+            "换你先攻咯，这次打算走什么开局呀？",
+          ]), "idle", 3400);
       return;
     }
     if (action === "toggle-mode") {
@@ -1801,6 +2020,17 @@ async function handleAction(action) {
       state.mode = state.mode === "ai" ? "local" : "ai";
       savePrefs();
       await resetMatch(false);
+      speak(pickFresh(state.mode === "local"
+        ? [
+            "要跟朋友双人对战啦？小鲸搬好小板凳当裁判去咯～",
+            "切到人人对弈啦！需要参谋的话随时右键喊我吃瓜～",
+            "双人同屏模式开启！让小鲸看看你们俩谁更厉害！",
+          ]
+        : [
+            "回来找小鲸切磋啦？随时奉陪！",
+            "人机对弈模式回归！点「开始」咱俩接着较量～",
+            "终于又轮到小鲸亲自上场咯！",
+          ]), "idle", 3400);
       return;
     }
     if (action === "undo") { await undoMove(); return; }
@@ -1867,28 +2097,69 @@ function pickProactiveUndoRejectedLine(tier) {
   ]);
 }
 
-function pickProactiveResignLine(tier) {
+function pickProactiveResignRequestLine(tier) {
   if (tier.lv <= 2) {
     return pickFresh([
-      "切…这盘彻底算死了，你运气真好！小鲸认输，下盘等着瞧！",
-      "哼！每条路都被你封死了，不浪费时间了，这局算你赢！",
-      "可恶…居然真被逼进绝境了！小鲸投子认负，快开下一局！",
-      "算透了，怎么走都要输…行吧，这盘小鲸认栽，下次绝不放水！",
+      "切…这盘彻底算死了，继续下也只是走过场！准许小鲸认输直接开下盘吧？",
+      "哼，每条路都被你封死了，不浪费时间了，让我直接投子认负行不行？",
+      "可恶…怎么算都是必败了，这局算你赢，别折磨小鲸了好不好！",
     ]);
   }
   if (tier.lv >= 4) {
     return pickFresh([
-      "呜哇，怎么算都是必败了…小鲸投降啦，你这盘下得太漂亮了！",
-      "彻底防不住咯～这盘我认输，能跟你下出这种局真开心！",
-      "举白旗啦！你把每一条活路都封死了，小鲸甘拜下风～",
-      "好厉害…小鲸算完所有变化都没解法了，这盘算你完胜！",
+      "呜哇，怎么算都是必败了…小鲸想投降啦，放我一马好不好嘛～",
+      "彻底防不住咯～你这盘下得太漂亮了，让我直接举白旗认输吧？",
+      "好厉害…每条活路都被你堵死了，可以准许小鲸认输吗～",
     ]);
   }
   return pickFresh([
-    "算完所有变化都无解了…小鲸认输，这局是你赢啦！",
-    "佩服佩服，已经完全没有活路咯，小鲸爽快投子！",
-    "防线彻底崩啦，就不垂死挣扎了，恭喜拿下这盘！",
-    "每一手都是必败了，小鲸认栽，要再来一局吗？",
+    "算完所有变化都无解了…小鲸想举白旗认输，这局可以直接算你赢吗？",
+    "防线彻底崩啦，就不垂死挣扎了，同意小鲸爽快投子吧？",
+    "已经完全没有活路咯～让我体面认输，早点开下一局怎么样？",
+  ]);
+}
+
+function pickProactiveResignAcceptedLine(tier) {
+  if (tier.lv <= 2) {
+    return pickFresh([
+      "哼，这盘算你运气好！别得意太早，下一局小鲸绝不放水！",
+      "行吧，体面收场！快开新局，我要马上把场子找回来！",
+      "认栽了认栽了…下次可不会这么容易让你赢咯！",
+    ]);
+  }
+  if (tier.lv >= 4) {
+    return pickFresh([
+      "嘿嘿，谢谢手下留情～这盘你赢得好漂亮，能和你下出这种局真开心！",
+      "太好啦不用被按在棋盘上摩擦了～恭喜完胜，再来一局嘛！",
+      "心服口服！小鲸举双手双鳍投降～休息一下继续切磋吧～",
+    ]);
+  }
+  return pickFresh([
+    "谢啦～输得心服口服！恭喜拿下这盘，要不要再来一局？",
+    "爽快！这盘被你彻底压制了，回头我可得好好复盘一下～",
+    "甘拜下风咯～能体面投子真舒服，下盘我再找回状态！",
+  ]);
+}
+
+function pickProactiveResignRejectedLine(tier) {
+  if (tier.lv <= 2) {
+    return pickFresh([
+      "喂！连认输都不准的吗？！行，那我就陪你下到最后一步，看你别走漏了！",
+      "哼！非要亲手连成五子才过瘾是吧？魔鬼！那我接着走就是了！",
+      "啧，真冷酷啊…万一你待会儿大意翻车了可别哭哦！",
+    ]);
+  }
+  if (tier.lv >= 4) {
+    return pickFresh([
+      "呜哇好坏哦！明知道我都必败了还要欺负我…哼，那我偏要顽强抵抗一下！",
+      "欸～想亲手把五连摆出来对不对？真拿你没办法，陪你下完好啦～",
+      "不许投降吗？那说好了，要是待会儿被我找到翻盘机会可不许赖皮哦！",
+    ]);
+  }
+  return pickFresh([
+    "诶？不准我投降吗…好吧好吧，那就陪你把收官下完！",
+    "非要亲手终结比赛呀～行，小鲸硬着头皮接招，你可别走神哦！",
+    "好家伙，一丝活路都不放过还要看我挣扎…那我继续落子咯！",
   ]);
 }
 
@@ -1937,7 +2208,7 @@ function pickProactiveDrawRejectedLine(tier) {
   ]);
 }
 
-async function commitAiMove(ev) {
+async function commitAiMove(ev, meta = {}) {
   if (!ev?.move) {
     state.busy = false;
     setPetMood("idle");
@@ -1958,24 +2229,40 @@ async function commitAiMove(ev) {
   };
 
   if (state.winner !== null) {
+    clearPlayerIdleReminder();
     await archiveGame();
     const reward = (state.winner === state.human || state.moves.length >= XIAOJING_RULES.longGameAffinityPly) ? 4 : 2;
     settleEndReward(reward);
     const tier = getAffinityTier();
+    const isBlitz = state.moves.length <= 12;
     if (state.winner === state.human) {
-      speak(pickFresh(tier.lv <= 2
-        ? [
-            "唔哇！！怎么可能输给你啊！下盘一定赢回来！",
-            "可恶…居然被你偷到一胜！不算不算，再来一局！",
-            "哼！刚才只是小鲸手滑了一下，别得意忘形！",
-            "不服！明明差点就赢了，快点新局我要复仇！",
-          ]
-        : [
-            "哇，居然赢了小鲸！下次一定赢回来！",
-            "不愧是你，这盘输得心服口服～再来一局吧！",
-            "好厉害！小鲸的防线彻底被你打穿啦～",
-            "呜哇输掉了…不过这局下得真过瘾！",
-          ]), "panic", 5000);
+      if (state.aiWasWinning) {
+        speak(pickFresh([
+          "呜哇！！刚才明明是我大优的，怎么被你硬生生翻盘了啦！太离谱了！",
+          "惊天大逆转？！小鲸煮熟的鸭子怎么飞啦！下局一定稳住！",
+          "好惨烈的被翻盘…你这后手反击也太致命了吧！",
+        ]), "panic", 5200);
+      } else if (isBlitz) {
+        speak(pickFresh([
+          "诶？！十几手就被你秒了？！刚才小鲸是不是还没睡醒啊…",
+          "闪电战翻车啦！才下这么几步就输了，不算不算快重来！",
+          "呜哇好快的速杀！小鲸还没热完身呢就被你带走了！",
+        ]), "panic", 5200);
+      } else {
+        speak(pickFresh(tier.lv <= 2
+          ? [
+              "唔哇！！怎么可能输给你啊！下盘一定赢回来！",
+              "可恶…居然被你偷到一胜！不算不算，再来一局！",
+              "哼！刚才只是小鲸手滑了一下，别得意忘形！",
+              "不服！明明差点就赢了，快点新局我要复仇！",
+            ]
+          : [
+              "哇，居然赢了小鲸！下次一定赢回来！",
+              "不愧是你，这盘输得心服口服～再来一局吧！",
+              "好厉害！小鲸的防线彻底被你打穿啦～",
+              "呜哇输掉了…不过这局下得真过瘾！",
+            ]), "panic", 5000);
+      }
     } else if (state.usedAssistInPvE) {
       speak(pickFresh([
         "都说了别全信对手的啦，左右互搏总得赢一边嘛～哈哈！",
@@ -1983,6 +2270,18 @@ async function commitAiMove(ev) {
         "哼哼，抄小鲸作业也打不过本尊吧！下次靠自己试试呀～",
         "左右互搏结束！结论：还是原装正版小鲸更强一点点～",
       ]), "smug", 5200);
+    } else if (state.humanWasWinning) {
+      speak(pickFresh([
+        "耶！！绝地大翻盘！刚才差点以为要输了，还好小鲸撑住了～",
+        "哈哈哈哈反杀成功！不到最后一手绝不放弃，这才是棋逢小鲸！",
+        "惊险大逆转拿下！刚才手心都出汗啦，太刺激了！",
+      ]), "smug", 5200);
+    } else if (isBlitz) {
+      speak(pickFresh([
+        "十几手就收工啦～热身还没开始呢，快开下一局！",
+        "闪电速胜！你今天开局走得太奔放啦，再来一盘认真防哦～",
+        "哇这么快就五连啦！快点新局，我还没下过瘾呢！",
+      ]), "smug", 5000);
     } else {
       speak(pickFresh(tier.lv <= 2
         ? [
@@ -2000,10 +2299,82 @@ async function commitAiMove(ev) {
     }
   } else {
     if (state.petMood === "think") setPetMood("idle");
-    banterOnAiMove(ev);
+    const tier = getAffinityTier();
+    const thinkMs = meta.thinkDurationMs || 0;
+    const prevZone = state.banterZone;
+    const bigReverse = (prevZone === "ai_win" || prevZone === "ai_lead") && (ev.aiState === -1 || ev.aiAdvantage <= -280)
+      || (prevZone === "human_win" || prevZone === "human_lead") && (ev.aiState === 1 || ev.aiAdvantage >= 280);
+    if (bigReverse) {
+      banterOnAiMove(ev);
+    } else if (meta.harassedDizzy) {
+      speak(pickFresh(tier.lv <= 2
+        ? [
+            "好晕…差点把棋子放歪了！要是下臭了全怪你！",
+            "呜…被你甩得头昏眼花，先凭直觉落这手了！",
+            "脑子还在转圈呢！这步要是不够犀利都算你捣乱的错！",
+          ]
+        : [
+            "好晕好晕…差点落错格子了，还好小鲸记性够好～",
+            "晃得我眼冒金星啦…勉强把刚才想好的那步摆上去了！",
+            "晕乎乎地落完这手了，不许再趁我算棋的时候晃我啦～",
+          ]), "dizzy", 4200);
+    } else if (meta.harassedPoke) {
+      speak(pickFresh(tier.lv <= 2
+        ? [
+            "哼！就算一直戳我，小鲸还是把这步算出来了！",
+            "差点被你戳分神了…行了，就走这手，满意了吧！",
+            "一边躲你手指一边算棋，小鲸厉害吧！接招！",
+          ]
+        : [
+            "嘿嘿，就算一直戳我也没能打断我哦～这步落好啦！",
+            "顶着你的连环戳终于算完啦！这手你觉得怎么样～",
+            "好啦好啦落子了！刚才被你戳得差点笑场呢～",
+          ]), "smug", 4000);
+    } else if (thinkMs >= 5000) {
+      speak(pickFresh(tier.lv <= 2
+        ? [
+            "久等了！想这么久可不是白想的，接招吧！",
+            "哼，终于算透了！这步你可得好好琢磨琢磨！",
+            "等急了吧？为了算清这手，小鲸把每条分支都翻遍了！",
+          ]
+        : tier.lv >= 4
+          ? [
+              "久等啦～刚才仔细算了好久，这步我可是很满意的哦！",
+              "呼…终于想到好招啦！让你等这么久真不好意思呀～",
+              "辛苦你等我啦！这步倾注了小鲸全部脑细胞，接招吧～",
+            ]
+          : [
+              "久等啦！终于理清这盘变化了，就走这手！",
+              "呼…总算算明白了，这步应该挺不错的！",
+              "抱歉让你等了一会儿，小鲸认真挑了一步稳妥的！",
+            ]), "idle", 4200);
+    } else if (state.mode === "ai" && state.moves.length <= 4 && ev.openingSource !== "book" && !state.offBookTeased) {
+      state.offBookTeased = true;
+      speak(pickFresh(tier.lv <= 2
+        ? [
+            "诶？才走两步就脱离定式开局库了，这是什么野路子呀！",
+            "小鲸的定式小本本上可没记这招，好啊，真刀真枪自己算！",
+            "这么快就脱谱了？行，让我看看你这套神秘开局有多厉害！",
+          ]
+        : [
+            "哇，这么快就走出开局库啦？看来从一开始就要认真算起来咯！",
+            "居然走出了定式之外的变化，有意思，小鲸接招啦～",
+            "开局就不按套路出牌呀！那小鲸也即兴发挥陪你下咯～",
+          ]), "idle", 4200);
+    } else if (state.moves.length >= 50 && !state.marathonTeased) {
+      state.marathonTeased = true;
+      speak(pickFresh([
+        "哇已经缠斗五十手啦！这盘简直像高手过招一样焦灼呢～",
+        "不知不觉下了五十手！这盘马拉松大战太精彩了！",
+        "五十手还在难解难分，咱俩今天真是棋逢对手呀！",
+      ]), "idle", 4200);
+    } else {
+      banterOnAiMove(ev);
+    }
   }
   state.busy = false;
   render();
+  schedulePlayerIdleReminder();
 }
 
 async function respondProactiveRequest(accepted) {
@@ -2011,6 +2382,24 @@ async function respondProactiveRequest(accepted) {
   if (!req || state.busy) return;
   const tier = getAffinityTier();
   state.pendingRequest = null;
+
+  if (req.type === "resign") {
+    if (accepted) {
+      state.winner = state.human;
+      state.suggestion = null;
+      clearPlayerIdleReminder();
+      await archiveGame();
+      settleEndReward(4);
+      speak(pickProactiveResignAcceptedLine(tier), "panic", 5200);
+      render();
+      return;
+    }
+    state.busy = true;
+    render();
+    speak(pickProactiveResignRejectedLine(tier), "panic", 4400);
+    await commitAiMove(req.ev);
+    return;
+  }
 
   if (req.type === "draw") {
     if (accepted) {
@@ -2097,10 +2486,23 @@ async function triggerAiMove() {
   }
   const gen = state.gameGen;
   state.busy = true;
+  state.thinkStartedAt = Date.now();
+  state.thinkHarassedPoke = false;
+  state.thinkHarassedDizzy = false;
+  state.thinkPokeCount = 0;
   scheduleThinkMood();
   render();
   const res = await call("analyze", { player: state.current });
   if (state.gameGen !== gen) return;
+  const holdRem = state.dizzyHoldUntil - Date.now();
+  if (holdRem > 0) {
+    await new Promise((resolve) => setTimeout(resolve, holdRem));
+    if (state.gameGen !== gen) return;
+  }
+  const thinkDurationMs = Date.now() - state.thinkStartedAt;
+  const harassedPoke = state.thinkHarassedPoke;
+  const harassedDizzy = state.thinkHarassedDizzy;
+  state.dizzyHoldUntil = 0;
   clearThinkMood();
   const ev = evalFromAnalyze(res, state.current);
   state.lastEval = ev;
@@ -2150,12 +2552,15 @@ async function triggerAiMove() {
     if (resignTriggered) {
       state.proactiveRolled.resign = true;
       if (Math.random() < tier.proactiveResignProb) {
-        state.winner = state.human;
-        state.suggestion = null;
-        await archiveGame();
-        settleEndReward(4);
+        state.pendingRequest = {
+          type: "resign",
+          ev,
+          text: pickProactiveResignRequestLine(tier),
+          mood: "panic",
+        };
         state.busy = false;
-        speak(pickProactiveResignLine(tier), "panic", 5200);
+        setPetMood("panic");
+        triggerPetBounce();
         render();
         return;
       }
@@ -2192,11 +2597,27 @@ async function triggerAiMove() {
   }
 
   // 4. Normal AI Move
-  await commitAiMove(ev);
+  await commitAiMove(ev, { thinkDurationMs, harassedPoke, harassedDizzy });
 }
 
 async function handleBoardClick(event) {
-  if (state.replay || state.busy || state.pendingRequest || state.winner !== null) return;
+  if (state.replay || state.busy || state.pendingRequest) return;
+  if (state.winner !== null) {
+    const tier = getAffinityTier();
+    speak(pickFresh(tier.lv <= 2
+      ? [
+          "这盘已经结束啦！还想切磋的话点右下角「新局」嘛～",
+          "喂，胜负都分出来了还点棋盘干嘛？快开「新局」啦！",
+          "已经终局咯！不服气就点右下角「新局」再来一战！",
+        ]
+      : [
+          "这盘已经分出胜负啦～想再来一局的话点右下角「新局」哦！",
+          "终局棋盘只能欣赏不能落子啦，点「新局」我们继续下吧～",
+          "意犹未尽吗？点右下角「新局」，小鲸马上陪你开下一盘！",
+        ]), "idle", 3400);
+    triggerPetBounce();
+    return;
+  }
   if (!state.started) {
     state.preStartClicks += 1;
     const tier = getAffinityTier();
@@ -2254,12 +2675,57 @@ async function playMove(pt, fromAssist) {
   clearSpeech();
   render();
 
+  clearPlayerIdleReminder();
+  const moveGapMs = state.playerTurnStartedAt ? (Date.now() - state.playerTurnStartedAt) : 9999;
+  if (state.mode === "ai" && moveGapMs < 1500) {
+    state.fastMoveStreak += 1;
+  } else {
+    state.fastMoveStreak = 0;
+  }
+
   const followedSuggestion = state.mode === "ai" && (
     fromAssist
     || (state.suggestion && pt.r === state.suggestion.r && pt.c === state.suggestion.c)
   );
   if (followedSuggestion) {
     state.usedAssistInPvE = true;
+    state.adoptedAssistCount += 1;
+    if (state.adoptedAssistCount <= 2) {
+      const tier = getAffinityTier();
+      state.preserveSpeechOnce = true;
+      speak(pickFresh(tier.lv <= 2
+        ? [
+            "哼，居然真的照抄小鲸的作业了！",
+            "用小鲸的思路来打小鲸，你也真有意思呢～",
+            "乖乖照着推荐点落子啦？接下来看我怎么破自己这招！",
+          ]
+        : tier.lv >= 4
+          ? [
+              "嘿嘿，听军师的准没错吧～",
+              "采纳我的建议啦？那接下来我可得认真应付自己设的局咯！",
+              "选了小鲸推荐的这手呢～感觉咱俩越来越有默契啦！",
+            ]
+          : [
+              "直接照着我标的点下呀，挺信任小鲸的嘛～",
+              "采纳军师建议咯！那现在换对手小鲸来接招！",
+              "哼哼，偷师成功，不过下一手可别全靠我哦～",
+            ]), tier.lv >= 4 ? "idle" : "smug", 3600);
+    }
+  } else if (state.mode === "ai" && state.fastMoveStreak >= 3 && !state.fastMoveTeased) {
+    state.fastMoveTeased = true;
+    state.preserveSpeechOnce = true;
+    const tier = getAffinityTier();
+    speak(pickFresh(tier.lv <= 2
+      ? [
+          "喂喂你落这么快真的看清了吗？待会儿可别又喊悔棋哦！",
+          "连着三手秒下？！你是在比手速还是在下五子棋呀！",
+          "手速这么快，小心一不留神踩进小鲸的陷阱里哦～",
+        ]
+      : [
+          "哇好果断的手速！看来你对这盘早就胸有成竹啦～",
+          "啪啪啪连落三子好干脆呀！节奏带得飞起呢～",
+          "下得好快！小鲸得集中注意力跟上你的节奏才行～",
+        ]), tier.lv <= 2 ? "smug" : "idle", 3600);
   }
 
   const moved = await call("move_stone", { r: pt.r, c: pt.c, player: state.current });
@@ -2276,28 +2742,56 @@ async function playMove(pt, fromAssist) {
       const reward = (state.winner === state.human || state.moves.length >= XIAOJING_RULES.longGameAffinityPly) ? 4 : 2;
       settleEndReward(reward);
       const tier = getAffinityTier();
-      speak(
-        state.winner === state.human
-          ? pickFresh(tier.lv <= 2
-              ? [
-                  "哼，这次算你厉害，居然赢了小鲸！下盘等着瞧！",
-                  "唔哇！被五连了…肯定是你运气好，再来一局！",
-                  "可恶，输掉了！小鲸记仇了哦，快开新局！",
-                  "切…这手确实防不住，算你蒙对了！",
-                ]
-              : [
-                  "哇，漂亮的五连！这次是你赢啦～",
-                  "服气啦！你这盘下得太稳了，小鲸甘拜下风～",
-                  "居然真的赢了小鲸，好厉害呀！再来一盘嘛～",
-                  "呜哇输掉了，但跟你对弈好开心！",
-                ])
-          : pickFresh([
-              "承让啦，棋逢小鲸可没那么好赢哦～",
-              "五子连珠！小鲸今天手感火热呢～",
-            ]),
-        state.winner === state.human ? "panic" : "smug",
-        5000
-      );
+      const isBlitz = state.moves.length <= 12;
+      if (state.winner === state.human && state.aiWasWinning) {
+        speak(pickFresh([
+          "呜哇！！刚才明明是我大优的，怎么被你硬生生翻盘了啦！",
+          "惊天大逆转？！小鲸刚才明明占尽上风的说…服气了服气了！",
+          "居然从绝境翻盘反杀我了！你这盘韧性太强啦！",
+        ]), "panic", 5200);
+      } else if (state.winner === state.human && isBlitz) {
+        speak(pickFresh([
+          "诶？！十几手就被你秒了？！小鲸刚才是不是还没睡醒啊…",
+          "闪电战翻车啦！才下这么几步就被五连了，快重开一局！",
+          "呜哇好快的速杀！热身都还没结束就被你赢走啦！",
+        ]), "panic", 5200);
+      } else {
+        speak(
+          state.winner === state.human
+            ? pickFresh(tier.lv <= 2
+                ? [
+                    "哼，这次算你厉害，居然赢了小鲸！下盘等着瞧！",
+                    "唔哇！被五连了…肯定是你运气好，再来一局！",
+                    "可恶，输掉了！小鲸记仇了哦，快开新局！",
+                    "切…这手确实防不住，算你蒙对了！",
+                  ]
+                : [
+                    "哇，漂亮的五连！这次是你赢啦～",
+                    "服气啦！你这盘下得太稳了，小鲸甘拜下风～",
+                    "居然真的赢了小鲸，好厉害呀！再来一盘嘛～",
+                    "呜哇输掉了，但跟你对弈好开心！",
+                  ])
+            : pickFresh([
+                "承让啦，棋逢小鲸可没那么好赢哦～",
+                "五子连珠！小鲸今天手感火热呢～",
+              ]),
+          state.winner === state.human ? "panic" : "smug",
+          5000
+        );
+      }
+    } else {
+      const winLabel = state.winner === 0 ? "和棋" : `${playerName(state.winner)}方`;
+      speak(pickFresh(state.winner === 0
+        ? [
+            "双方握手言和！小鲸搬小板凳看得好过瘾～",
+            "势均力敌的一盘好棋！要不要换小鲸上场来一局？",
+            "平局收场！你们俩旗鼓相当呢～",
+          ]
+        : [
+            `${winLabel}拿下！小鲸鼓掌～赢家要不要跟我切磋一局？`,
+            `精彩的五连！${winLabel}获胜，小鲸围观得很开心哦～`,
+            `裁判小鲸宣布：本局${winLabel}胜出！要不要再来一盘？`,
+          ]), "smug", 4800);
     }
     render();
     return;
@@ -2325,8 +2819,21 @@ async function analyzeCurrent() {
   clearThinkMood();
   render();
   if (state.mode === "ai") {
+    state.assistAnalyzeCount += 1;
     const tier = getAffinityTier();
-    if (tier.lv >= 4) {
+    if (state.assistAnalyzeCount >= 3) {
+      speak(pickFresh(tier.lv <= 2
+        ? [
+            `这局已经问我 ${state.assistAnalyzeCount} 次啦！${ev.coord} 标好了，干脆让小鲸自己跟自己下算了～`,
+            `第 ${state.assistAnalyzeCount} 次借算力！走 ${ev.coord}，再问小鲸要收咨询费咯！`,
+            `又来抄作业呀？${ev.coord} 给你，下盘试着自己多算两步嘛～`,
+          ]
+        : [
+            `嘿嘿这局都喊军师 ${state.assistAnalyzeCount} 次咯，走 ${ev.coord}，下完记得请小鲸吃小鱼干呀～`,
+            `第 ${state.assistAnalyzeCount} 次军师支援送达！试试 ${ev.coord}，小鲸随时罩着你～`,
+            `虽然这局问了好几次，不过看在咱俩交情份上，${ev.coord} 依然倾囊相授！`,
+          ]), tier.lv >= 4 ? "idle" : "smug");
+    } else if (tier.lv >= 4) {
       speak(pickFresh([
         `才、才不是想帮你呢…${ev.coord} 标在棋盘上了，快下吧～`,
         `悄悄帮你算好啦，${ev.coord} 这步最稳哦～`,
@@ -2555,11 +3062,24 @@ function openRecord(id) {
   state.page = "replay";
   state.petMenuOpen = false;
   render();
-  speak(pickFresh([
-    "回来复盘啦？让我看看你当时在哪步走歪的～",
-    "认真复盘的好习惯值得表扬！右键可以让我帮你分析每一步哦～",
-    "翻旧账时间到！拖下方进度条就能一步步回看啦～",
-  ]), "idle", 4200);
+  const replayLines = rec.mode === "ai" && rec.winner === rec.humanPlayer
+    ? [
+        "哼，专门翻出赢我的这盘来回味是吧！那我也顺便研究一下当时哪步走漏了～",
+        "点开你获胜的棋谱炫耀呀？行吧，这盘你确实下得挺漂亮～",
+        "又来重温战胜小鲸的辉煌战绩啦？拖进度条看看关键手吧！",
+      ]
+    : rec.winner === 0
+      ? [
+          "这盘势均力敌的和棋确实值得细细回味呢～",
+          "回来复盘这局拉锯和棋啦？看看哪一步原本能分出胜负吧！",
+          "棋逢对手的和局最耐看了，拖进度条慢慢复盘吧～",
+        ]
+      : [
+          "回来复盘这盘啦？别灰心，拖进度条看看哪步能逆转哦～",
+          "认真复盘的好习惯值得表扬！右键可以让我帮你分析每一步哦～",
+          "翻旧账时间到！让我带你找找当时在哪步走歪的～",
+        ];
+  speak(pickFresh(replayLines), "idle", 4200);
 }
 
 async function analyzeReplay() {

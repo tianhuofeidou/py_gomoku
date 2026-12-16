@@ -708,9 +708,12 @@ std::pair<std::string, WeightedPoints> tactical_candidates(
                 common = std::move(intersection);
             }
         }
-        VcfSolver solver{search, board, {}, {}};
-        const auto lines = solver.relief(player, defense.values);
-        if (plan) *plan = lines;
+        VcfPlan lines;
+        if (root) {
+            VcfSolver solver{search, board, {}, {}};
+            lines = solver.relief(player, defense.values);
+            if (plan) *plan = lines;
+        }
         std::vector<Point> selected;
         for (const auto& point : defense.order) {
             if (common.count(point) || (lines && lines->moves.count(point)))

@@ -51,7 +51,24 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     private var needsNativeSync = false
     private var dialogue = DialogueHistory()
     private var speech: Job? = null
+    private var idleReminder: Job? = null
     private var pokeCount = 0
+    private var thinkPokeCount = 0
+    private var thinkStartedAt = 0L
+    private var thinkApologyShown = false
+    private var thinkHarassedPoke = false
+    private var thinkHarassedDizzy = false
+    private var dizzyHoldUntil = 0L
+    private var playerTurnStartedAt = 0L
+    private var fastMoveStreak = 0
+    private var fastMoveTeased = false
+    private var offBookTeased = false
+    private var marathonTeased = false
+    private var assistAnalyzeCount = 0
+    private var adoptedAssistCount = 0
+    private var aiWasWinning = false
+    private var humanWasWinning = false
+    private var preserveSpeechOnce = false
     private var dailyGain = 0
     private var gainDay = ""
     private var greetingDay = ""
@@ -87,8 +104,9 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         activeJob?.cancel()
         activeJob = null
         speech?.cancel()
+        idleReminder?.cancel()
         needsNativeSync = true
-        game.value = GameUiState(mode = mode, human = human, started = false, busy = false, thinkingSeconds = 0)
+        game.value = GameUiState(mode = mode, human = human, started = false, busy = false, thinkingSeconds = 0, dizzyHolding = false)
         whale.value = whale.value.copy(pending = null, mood = PetMood.IDLE, speech = "")
         previousAi = null
         rolled.clear()
@@ -99,6 +117,19 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         zone = 0
         stage = 0
         lastBanter = -10
+        thinkPokeCount = 0
+        thinkHarassedPoke = false
+        thinkHarassedDizzy = false
+        dizzyHoldUntil = 0L
+        fastMoveStreak = 0
+        fastMoveTeased = false
+        offBookTeased = false
+        marathonTeased = false
+        assistAnalyzeCount = 0
+        adoptedAssistCount = 0
+        aiWasWinning = false
+        humanWasWinning = false
+        preserveSpeechOnce = false
         ready = true
         save()
         viewModelScope.launch {
@@ -121,8 +152,40 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             }
             game.value = game.value.copy(started = true)
             if (aiTurn()) ai()
-            else if (cur.mode == "ai") newGameLine()
+            else {
+                if (cur.mode == "ai") newGameLine()
+                scheduleIdleReminder()
+            }
         }
+    }
+
+    fun switchSide(human: Int) {
+        if (game.value.mode != "ai" || game.value.busy) return
+        newGame("ai", human, silent = true)
+        speak(if (human == 2) Lines.switchToWhite else Lines.switchToBlack, PetMood.IDLE, 3400)
+    }
+
+    fun switchMode(mode: String) {
+        if (game.value.busy) return
+        newGame(mode, game.value.human, silent = true)
+        speak(if (mode == "local") Lines.switchToLocal else Lines.switchToAi, PetMood.IDLE, 3400)
+    }
+
+    fun setDarkTheme(dark: Boolean) {
+        if (prefs.value.dark == dark) return
+        updatePreferences { it.copy(dark = dark) }
+        speak(if (dark) Lines.themeDarkOn else Lines.themeDarkOff, PetMood.IDLE, 3200)
+    }
+
+    fun setBoardTheme(theme: String) {
+        if (prefs.value.boardTheme == theme) return
+        updatePreferences { it.copy(boardTheme = theme) }
+        val lines = when (theme) {
+            "walnut" -> Lines.boardThemeWalnut
+            "bamboo" -> Lines.boardThemeBamboo
+            else -> Lines.boardThemeWood
+        }
+        speak(lines, PetMood.IDLE, 3200)
     }
 
     fun resetPetPosition() {
@@ -173,6 +236,11 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
 
     fun place(r: Int, c: Int) {
         val before = game.value
+        if (before.winner != null && !before.busy && whale.value.pending == null) {
+            speak(if (level.number <= 2) Lines.endedClickLow else Lines.endedClickHigh, PetMood.IDLE, 3400)
+            bounce()
+            return
+        }
         if (!before.started && before.winner == null && !before.busy) {
             speak(
                 listOf(
@@ -186,6 +254,9 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         if (!canPlay() || before.moves.any { it.r == r && it.c == c }) return
+        idleReminder?.cancel()
+        val gapMs = if (playerTurnStartedAt > 0L) System.currentTimeMillis() - playerTurnStartedAt else 9999L
+        if (before.mode == "ai" && gapMs < 1500L) fastMoveStreak++ else fastMoveStreak = 0
         act("落子失败") {
             if (needsNativeSync) {
                 reset(main, before.human)
@@ -193,13 +264,40 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
                 needsNativeSync = false
             }
             val move = Move(r, c, before.current)
+            val followed = before.mode == "ai" && before.suggestion == move
             commit(move)
-            if (before.mode == "ai" && before.suggestion == move) usedAssist = true
+            if (followed) {
+                usedAssist = true
+                adoptedAssistCount++
+                if (adoptedAssistCount <= 2) {
+                    preserveSpeechOnce = true
+                    val tier = level.number
+                    speak(
+                        when {
+                            tier <= 2 -> Lines.adoptedLow
+                            tier >= 4 -> Lines.adoptedHigh
+                            else -> Lines.adoptedMid
+                        },
+                        if (tier >= 4) PetMood.IDLE else PetMood.SMUG,
+                        3600,
+                    )
+                }
+            } else if (before.mode == "ai" && fastMoveStreak >= 3 && !fastMoveTeased) {
+                fastMoveTeased = true
+                preserveSpeechOnce = true
+                speak(
+                    if (level.number <= 2) Lines.fastMoveLow else Lines.fastMoveHigh,
+                    if (level.number <= 2) PetMood.SMUG else PetMood.IDLE,
+                    3600,
+                )
+            }
             drawOffers = 0
             if (game.value.winner != null) naturalEnd(false)
             else if (aiTurn()) {
                 save()
                 ai()
+            } else {
+                scheduleIdleReminder()
             }
         }
     }
@@ -214,13 +312,19 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             val ev = evaluate(main, game.value.current)
             game.value = game.value.copy(suggestion = ev.move, evaluation = ev)
             val local = game.value.mode != "ai"
-            speak(when {
+            if (!local) assistAnalyzeCount++
+            val lines = when {
                 local -> Lines.analyzeLocal
+                assistAnalyzeCount >= 3 -> if (level.number <= 2) Lines.assistManyLow else Lines.assistManyHigh
                 level.number >= 4 -> Lines.analyzeHigh
                 level.number <= 2 -> Lines.analyzeLow
                 else -> Lines.analyzeMid
-            }, if (!local && level.number >= 4) PetMood.IDLE else PetMood.SMUG,
-                values = arrayOf("coord" to (ev.move?.coord ?: "—")))
+            }
+            speak(
+                lines,
+                if (!local && level.number >= 4) PetMood.IDLE else PetMood.SMUG,
+                values = arrayOf("coord" to (ev.move?.coord ?: "—"), "count" to assistAnalyzeCount),
+            )
         }
     }
 
@@ -306,8 +410,27 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     fun respond(accepted: Boolean) {
         val request = whale.value.pending ?: return
         act("处理小鲸请求失败") {
-            val high = level.number >= 4
+            val tier = level.number
+            val high = tier >= 4
             when {
+                request.type == PetRequestType.RESIGN && accepted -> {
+                    finish(game.value.human, 4)
+                    val lines = when {
+                        tier <= 2 -> Lines.resignYesLow
+                        tier >= 4 -> Lines.resignYesHigh
+                        else -> Lines.resignYesMid
+                    }
+                    speak(lines, PetMood.PANIC, 5200)
+                }
+                request.type == PetRequestType.RESIGN -> {
+                    val lines = when {
+                        tier <= 2 -> Lines.resignNoLow
+                        tier >= 4 -> Lines.resignNoHigh
+                        else -> Lines.resignNoMid
+                    }
+                    speak(lines, PetMood.PANIC, 4400)
+                    commitAi(request.evaluation, false)
+                }
                 request.type == PetRequestType.DRAW && accepted -> {
                     finish(0, 1)
                     speak(if (high) Lines.drawYesHigh else Lines.drawYes, duration = 4800)
@@ -358,7 +481,14 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
 
     private suspend fun ai() {
         val before = game.value
+        thinkStartedAt = System.currentTimeMillis()
+        thinkHarassedPoke = false
+        thinkHarassedDizzy = false
+        thinkPokeCount = 0
         val ev = evaluate(main, before.current)
+        val thinkDurationMs = System.currentTimeMillis() - thinkStartedAt
+        val harassedPoke = thinkHarassedPoke
+        val harassedDizzy = thinkHarassedDizzy
         game.value = game.value.copy(evaluation = ev)
         val tier = level
         val ply = before.moves.size
@@ -376,12 +506,12 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             if (ply >= Rules.MIN_AI_RESIGN_PLY && ev.allCandidatesChecked && ev.allCandidatesLosing &&
                 roll("resign", tier.resignProbability)
             ) {
-                finish(before.human, 4)
-                speak(when {
-                    tier.number <= 2 -> Lines.aiResignLow
-                    tier.number >= 4 -> Lines.aiResignHigh
-                    else -> Lines.aiResignMid
-                }, PetMood.PANIC, 5200)
+                val askLines = when {
+                    tier.number <= 2 -> Lines.resignAskLow
+                    tier.number >= 4 -> Lines.resignAskHigh
+                    else -> Lines.resignAskMid
+                }
+                ask(PetRequestType.RESIGN, ev, askLines, PetMood.PANIC)
                 return
             }
             flatStreak = if (ev.aiState == 0 && ev.aiAdvantage in Rules.DRAW_RANGE) flatStreak + 1 else 0
@@ -390,7 +520,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
                 return
             }
         }
-        commitAi(ev)
+        commitAi(ev, banter = true, thinkDurationMs = thinkDurationMs, harassedPoke = harassedPoke, harassedDizzy = harassedDizzy)
     }
 
     private fun roll(action: String, probability: Double) = rolled.add(action) && Random.nextDouble() < probability
@@ -401,25 +531,72 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         bounce()
     }
 
-    private suspend fun commitAi(ev: PositionEvaluation, banter: Boolean = true) {
+    private suspend fun commitAi(
+        ev: PositionEvaluation,
+        banter: Boolean = true,
+        thinkDurationMs: Long = 0L,
+        harassedPoke: Boolean = false,
+        harassedDizzy: Boolean = false,
+    ) {
         commit(checkNotNull(ev.move) { "引擎未返回合法落点" })
         val previous = previousAi?.aiAdvantage ?: 0
         previousAi = ev
-        if (game.value.winner != null) naturalEnd(true)
-        else if (banter) banter(ev, previous)
+        if (game.value.winner != null) {
+            naturalEnd(true)
+        } else if (banter) {
+            val tier = level.number
+            val bigReverse = (zone > 0 && (ev.aiState == -1 || ev.aiAdvantage <= -280)) ||
+                (zone < 0 && (ev.aiState == 1 || ev.aiAdvantage >= 280))
+            when {
+                bigReverse -> banter(ev, previous)
+                harassedDizzy -> speak(if (tier <= 2) Lines.thinkDoneDizzyLow else Lines.thinkDoneDizzyHigh, PetMood.DIZZY, 4200)
+                harassedPoke -> speak(if (tier <= 2) Lines.thinkDonePokeLow else Lines.thinkDonePokeHigh, PetMood.SMUG, 4000)
+                thinkDurationMs >= 5000L -> speak(
+                    when {
+                        tier <= 2 -> Lines.thinkLongDoneLow
+                        tier >= 4 -> Lines.thinkLongDoneHigh
+                        else -> Lines.thinkLongDoneMid
+                    },
+                    PetMood.IDLE,
+                    4200,
+                )
+                game.value.mode == "ai" && game.value.moves.size <= 4 && ev.openingSource != "book" && !offBookTeased -> {
+                    offBookTeased = true
+                    speak(if (tier <= 2) Lines.offBookLow else Lines.offBookHigh, PetMood.IDLE, 4200)
+                }
+                game.value.moves.size >= 50 && !marathonTeased -> {
+                    marathonTeased = true
+                    speak(Lines.marathon, PetMood.IDLE, 4200)
+                }
+                else -> banter(ev, previous)
+            }
+            scheduleIdleReminder()
+        } else {
+            scheduleIdleReminder()
+        }
     }
 
     private fun naturalEnd(aiMoved: Boolean) {
+        idleReminder?.cancel()
         val current = game.value
         val winner = checkNotNull(current.winner)
         finish(winner, if (winner == current.human || current.moves.size >= Rules.LONG_GAME_PLY) 4 else 2)
-        if (current.mode != "ai") return
+        if (current.mode != "ai") {
+            if (winner == 0) speak(Lines.localEndDraw, PetMood.SMUG, 4800)
+            else speak(Lines.localEndWin, PetMood.SMUG, 4800, values = arrayOf("side" to if (winner == 1) "黑" else "白"))
+            return
+        }
         val low = level.number <= 2
+        val isBlitz = current.moves.size <= 12
         when {
+            winner == current.human && aiWasWinning -> speak(Lines.comebackHuman, PetMood.PANIC, 5200)
+            winner == current.human && isBlitz -> speak(Lines.blitzHuman, PetMood.PANIC, 5200)
             winner == current.human && aiMoved -> speak(if (low) Lines.aiEndHumanLow else Lines.aiEndHuman, PetMood.PANIC, 5000)
             winner == current.human -> speak(if (low) Lines.humanWinLow else Lines.humanWin, PetMood.PANIC, 5000)
             !aiMoved -> speak(Lines.humanEndOther, PetMood.SMUG, 5000)
             usedAssist && winner != 0 -> speak(Lines.assistLoss, PetMood.SMUG, 5200)
+            humanWasWinning && winner != 0 -> speak(Lines.comebackAi, PetMood.SMUG, 5200)
+            isBlitz && winner != 0 -> speak(Lines.blitzAi, PetMood.SMUG, 5000)
             else -> speak(if (low) Lines.aiWinLow else Lines.aiWin, PetMood.SMUG, 5000)
         }
     }
@@ -444,6 +621,8 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         val ply = game.value.moves.size
         val old = zone
         zone = next
+        if (next == 2) aiWasWinning = true
+        if (next == -2) humanWasWinning = true
         val low = level.number <= 2
         val swing = ev.aiAdvantage - previous
         if (old > 0 && next < 0 && (swing <= -420 || ev.aiState == -1)) {
@@ -505,7 +684,12 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             replayRewards++
             affinity(1)
         }
-        speak(Lines.replayOpen)
+        val replayLines = when {
+            record.mode == "ai" && record.winner == record.humanPlayer -> Lines.replayOpenWin
+            record.winner == 0 -> Lines.replayOpenDraw
+            else -> Lines.replayOpen
+        }
+        speak(replayLines)
         save()
     }
 
@@ -547,7 +731,22 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     fun poke() {
         if (whale.value.pending != null || !ready) return
         if (game.value.busy || replayPage.value?.busy == true) {
-            // 思考中戳小鲸不覆盖 THINK 动作与思考气泡，仅给轻微弹跳反馈
+            thinkHarassedPoke = true
+            val tier = level.number
+            if (++thinkPokeCount >= 4) {
+                thinkPokeCount = 0
+                speak(if (tier <= 2) Lines.thinkPokeAngryLow else Lines.thinkPokeAngryHigh, PetMood.PANIC, 2500)
+            } else {
+                speak(
+                    when {
+                        tier <= 2 -> Lines.thinkPokeLow
+                        tier >= 4 -> Lines.thinkPokeHigh
+                        else -> Lines.thinkPokeMid
+                    },
+                    PetMood.THINK,
+                    2200,
+                )
+            }
             bounce()
             return
         }
@@ -561,8 +760,17 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun shake() {
-        if (!ready || game.value.busy || replayPage.value?.busy == true) return
+        if (!ready) return
         affinity(-1)
+        if (game.value.busy || replayPage.value?.busy == true) {
+            thinkHarassedDizzy = true
+            dizzyHoldUntil = System.currentTimeMillis() + 3000L
+            game.value = game.value.copy(dizzyHolding = true)
+            speak(Lines.thinkShake, PetMood.DIZZY, 3000)
+            bounce()
+            save()
+            return
+        }
         speak(Lines.shake, PetMood.DIZZY)
         bounce()
         save()
@@ -597,6 +805,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun affinity(delta: Int) {
         if (delta == 0) return
+        val beforeLv = whale.value.level.number
         var applied = delta
         if (delta > 0) {
             val day = today()
@@ -608,6 +817,50 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             dailyGain += applied
         }
         whale.value = whale.value.copy(points = (whale.value.points + applied).coerceIn(0, 100))
+        val afterLv = whale.value.level.number
+        if (applied > 0 && afterLv > beforeLv) {
+            val upLines = when (afterLv) {
+                2 -> Lines.levelUp2
+                3 -> Lines.levelUp3
+                4 -> Lines.levelUp4
+                5 -> Lines.levelUp5
+                else -> null
+            }
+            if (upLines != null) {
+                viewModelScope.launch {
+                    delay(600L)
+                    if (!game.value.busy && whale.value.pending == null) {
+                        speak(upLines, PetMood.SMUG, 5200)
+                        bounce()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleIdleReminder() {
+        idleReminder?.cancel()
+        val cur = game.value
+        if (cur.mode != "ai" || !cur.started || cur.winner != null || cur.busy || whale.value.pending != null || aiTurn()) return
+        playerTurnStartedAt = System.currentTimeMillis()
+        val gen = generation
+        val ply = cur.moves.size
+        idleReminder = viewModelScope.launch {
+            delay(35_000L)
+            val now = game.value
+            if (gen != generation || now.moves.size != ply || !now.started || now.winner != null || now.busy || whale.value.pending != null) return@launch
+            val tier = level.number
+            speak(
+                when {
+                    tier <= 2 -> Lines.idleRemindLow
+                    tier >= 4 -> Lines.idleRemindHigh
+                    else -> Lines.idleRemindMid
+                },
+                if (tier <= 2) PetMood.SMUG else PetMood.IDLE,
+                4000,
+            )
+            bounce()
+        }
     }
 
     private fun mood(value: PetMood) {
@@ -625,7 +878,8 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         speech = viewModelScope.launch {
             delay(duration)
             val current = whale.value
-            whale.value = current.copy(speech = "", mood = if (current.mood == PetMood.THINK) PetMood.THINK else PetMood.IDLE)
+            val busyNow = game.value.busy || replayPage.value?.busy == true
+            whale.value = current.copy(speech = "", mood = if (busyNow) PetMood.THINK else PetMood.IDLE)
         }
     }
 
@@ -733,26 +987,57 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     ): PositionEvaluation {
         val gen = generation
         val startedAt = System.currentTimeMillis()
+        thinkApologyShown = false
         val timer = viewModelScope.launch {
             delay(Rules.THINK_DELAY_MS)
             if (gen == generation) {
-                speech?.cancel()
-                whale.value = whale.value.copy(mood = PetMood.THINK, speech = "")
+                if (!preserveSpeechOnce) {
+                    speech?.cancel()
+                    whale.value = whale.value.copy(speech = "")
+                }
+                preserveSpeechOnce = false
+                if (whale.value.mood != PetMood.DIZZY) {
+                    whale.value = whale.value.copy(mood = PetMood.THINK)
+                }
             }
             while (gen == generation) {
-                val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000L).toInt()
+                val now = System.currentTimeMillis()
+                val elapsedSec = ((now - startedAt) / 1000L).toInt()
+                val holding = now < dizzyHoldUntil
+                if (game.value.dizzyHolding != holding) {
+                    game.value = game.value.copy(dizzyHolding = holding)
+                }
                 if (elapsedSec >= Rules.THINK_TIMER_THRESHOLD_SEC && game.value.thinkingSeconds != elapsedSec) {
                     game.value = game.value.copy(thinkingSeconds = elapsedSec)
+                }
+                if (elapsedSec >= 8 && !thinkApologyShown && !holding && whale.value.speech.isEmpty()) {
+                    thinkApologyShown = true
+                    val tier = level.number
+                    speak(
+                        when {
+                            tier <= 2 -> Lines.thinkApologyLow
+                            tier >= 4 -> Lines.thinkApologyHigh
+                            else -> Lines.thinkApologyMid
+                        },
+                        PetMood.THINK,
+                        3000,
+                    )
                 }
                 delay(250L)
             }
         }
         val response = try {
-            native { NativeBridge.analyze(session, player, forbidden, scale) }
+            val res = native { NativeBridge.analyze(session, player, forbidden, scale) }
+            val holdRem = dizzyHoldUntil - System.currentTimeMillis()
+            if (holdRem > 0L && gen == generation) {
+                delay(holdRem)
+            }
+            res
         } finally {
             timer.cancel()
             if (gen == generation) {
-                game.value = game.value.copy(thinkingSeconds = 0)
+                dizzyHoldUntil = 0L
+                game.value = game.value.copy(thinkingSeconds = 0, dizzyHolding = false)
                 if (whale.value.mood == PetMood.THINK) whale.value = whale.value.copy(mood = PetMood.IDLE)
             }
         }
@@ -905,7 +1190,8 @@ private fun JSONObject.toEvaluation(player: Int, human: Int): PositionEvaluation
         floor(blackProbability * 100 + 0.5).toInt().coerceIn(1, 99),
         if (human == 1) -blackScore else blackScore, if (player == human) -state else state,
         score != null, optBoolean("all_candidates_checked"),
-        ranked.isNotEmpty() && ranked.all { it.optInt("state") == -1 }, other, optBoolean("no_alternative"))
+        ranked.isNotEmpty() && ranked.all { it.optInt("state") == -1 }, other, optBoolean("no_alternative"),
+        optString("opening_source", ""))
 }
 
 private fun PositionEvaluation.toJson(): JSONObject = JSONObject()

@@ -11,6 +11,7 @@ data class GameUiState(
     val winner: Int? = null,
     val busy: Boolean = false,
     val thinkingSeconds: Int = 0,
+    val dizzyHolding: Boolean = false,
     val error: String? = null,
     val suggestion: Move? = null,
     val evaluation: PositionEvaluation? = null,
@@ -87,6 +88,7 @@ data class PositionEvaluation(
     val allCandidatesLosing: Boolean,
     val hasOtherNonLosingCandidate: Boolean,
     val noAlternative: Boolean,
+    val openingSource: String = "",
 ) {
     val summary: String get() = when {
         !hasValidScore -> "—"
@@ -137,7 +139,7 @@ internal object XiaojingRules {
 }
 
 enum class PetMood { IDLE, THINK, SMUG, PANIC, DIZZY }
-enum class PetRequestType { UNDO, DRAW }
+enum class PetRequestType { UNDO, DRAW, RESIGN }
 
 data class PetRequest(val type: PetRequestType, val evaluation: PositionEvaluation, val text: String)
 

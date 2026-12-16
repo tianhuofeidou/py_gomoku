@@ -229,14 +229,18 @@ internal fun XiaojingPet(
 
 @Composable
 private fun RequestCard(request: PetRequest, busy: Boolean, respond: (Boolean) -> Unit, modifier: Modifier) {
+    val (title, acceptLabel, rejectLabel) = when (request.type) {
+        PetRequestType.UNDO -> Triple("小鲸请求悔棋", "同意悔棋", "拒绝")
+        PetRequestType.RESIGN -> Triple("小鲸请求认输", "接受认输", "不许投降")
+        PetRequestType.DRAW -> Triple("小鲸提议和棋", "同意和棋", "继续下")
+    }
     Surface(modifier, color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(14.dp), shadowElevation = 5.dp) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text(if (request.type == PetRequestType.UNDO) "小鲸请求悔棋" else "小鲸提议和棋",
-                fontWeight = FontWeight.Bold)
+            Text(title, fontWeight = FontWeight.Bold)
             Text(request.text, style = MaterialTheme.typography.bodyMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button({ respond(true) }, enabled = !busy) { Text("同意") }
-                OutlinedButton({ respond(false) }, enabled = !busy) { Text("拒绝") }
+                Button({ respond(true) }, enabled = !busy) { Text(acceptLabel) }
+                OutlinedButton({ respond(false) }, enabled = !busy) { Text(rejectLabel) }
             }
         }
     }
