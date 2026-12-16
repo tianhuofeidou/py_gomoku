@@ -1,6 +1,6 @@
 [package]
 name = "qifeng-xiaojing"
-version = "2.0.3"
+version = "2.0.4"
 description = "棋逢小鲸五子棋桌面应用"
 authors = ["棋逢小鲸"]
 edition = "2021"

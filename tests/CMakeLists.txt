@@ -80,3 +80,11 @@ if(TARGET pbrain-gomoku)
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(protocol_smoke PROPERTIES TIMEOUT 120)
 endif()
+
+if(TARGET gomoku-llm-cli)
+    add_test(NAME llm_cli_smoke
+        COMMAND ${GOMOKU_PYTHON} -B -X utf8
+                "${CMAKE_CURRENT_SOURCE_DIR}/regression/llm_cli_smoke.py"
+                "$<TARGET_FILE:gomoku-llm-cli>")
+    set_tests_properties(llm_cli_smoke PROPERTIES TIMEOUT 120)
+endif()

@@ -143,6 +143,11 @@ ctest --test-dir build/release --output-on-failure
 构建完成后可得到：
 - `gomoku-service`：桌面端本地 JSON 原生服务
 - `pbrain-gomoku`：Gomocup / Piskvork 标准协议引擎
+- gomoku-llm-cli：面向大模型的精简终端对弈接口，只返回棋盘、着法、轮次与赛果
+
+gomoku-llm-cli 默认由大模型执黑。它从标准输入逐行读取 MOVE <行> <列>（零基坐标），
+每次落子后自动让引擎应手，并向标准输出返回一行 JSON 局面。可用
+--llm-color white 让大模型执白。接口不返回候选排名、分数、五态或搜索统计。
 
 ### 2. 构建 Tauri v2 桌面端（Windows / macOS）
 

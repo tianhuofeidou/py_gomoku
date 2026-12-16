@@ -36,6 +36,12 @@ if(NOT TARGET gomoku_bridge)
 endif()
 set_target_properties(gomoku_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+# Debug APK 保留调试符号，同时优化搜索热点，避免深推以 -O0 运行。
+if(ANDROID AND CMAKE_BUILD_TYPE STREQUAL "Debug"
+   AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(gomoku_core PRIVATE -O2)
+endif()
+
 add_library(gomoku_native SHARED jni_bridge.cpp)
 target_include_directories(gomoku_native PRIVATE
     "${_gomoku_root}"
