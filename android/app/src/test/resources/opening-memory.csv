@@ -1,0 +1,27 @@
+# Both clients run these cases. Ply counts stones already played for F and L.
+# attribution,first persistent loss,final persistent loss,expected weight (- means absent)
+attribution,-,-,0.10
+attribution,12,12,1.00
+attribution,12,56,0.37
+attribution,12,-,0.37
+attribution,15,16,0.895
+attribution,20,21,0.745
+attribution,25,26,0.595
+attribution,30,31,0.41
+attribution,40,41,0.245
+attribution,50,51,0.13
+# disadvantage,weighted wins,weighted losses,weighted draws,elapsed games,expected B
+disadvantage,0,2,0,0,0.3333333333333333
+disadvantage,2,8,0,0,0.42857142857142855
+disadvantage,2,8,0,50,0.3333333333333333
+disadvantage,2,8,0,100,0.23076923076923078
+disadvantage,2,8,2,0,0.375
+disadvantage,8,2,0,0,0
+# patience,long-term,session,prior games,missed conversions,minimum losing turns
+patience,50,50,0,0,5
+patience,50,50,10,1,6
+patience,75,70,40,1,4
+patience,100,100,40,0,2
+patience,0,0,100,7,9
+patience,40,40,0,0,5
+patience,80,80,0,0,4

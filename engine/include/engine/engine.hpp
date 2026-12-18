@@ -47,6 +47,8 @@ struct TurnAnalysis {
 class Engine {
 public:
     Engine();
+    // An analysis branch is valid only until the live position changes.
+    std::unique_ptr<Engine> fork_assist(const Board& board) const;
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -70,6 +72,7 @@ public:
 
 private:
     struct Impl;
+    explicit Engine(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
 

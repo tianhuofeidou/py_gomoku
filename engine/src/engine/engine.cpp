@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -487,30 +488,14 @@ std::function<void()> begin_cold_temperature(D& deep, double cold) {
     }
 }
 
-template <typename D>
-std::function<void()> begin_proven_vcf(D& deep, Board& board, int player,
-                                       Point point, bool enabled) {
-    if (!enabled) return []() {};
-    if constexpr (requires {
-        deep.set_root_vcf(board, player, point);
-        deep.clear_root_vcf();
-    }) {
-        deep.set_root_vcf(board, player, point);
-        return [&deep]() { deep.clear_root_vcf(); };
-    } else if constexpr (requires {
-        deep.set_proven_vcf(board, player, point);
-        deep.clear_proven_vcf();
-    }) {
-        deep.set_proven_vcf(board, player, point);
-        return [&deep]() { deep.clear_proven_vcf(); };
-    } else {
-        (void)deep;
-        (void)board;
-        (void)player;
-        (void)point;
-        return []() {};
+struct RootVcfGuard {
+    DeepSearch& deep;
+
+    ~RootVcfGuard() {
+        deep.set_root_vcf(std::nullopt);
+        deep.set_root_relief(std::nullopt, 0, {});
     }
-}
+};
 
 template <typename D>
 bool call_no_defense(D& deep, Board& board, int player, const std::string& reason,
@@ -782,8 +767,8 @@ double tactical_weight_of(const WeightedPoints& points, Point point, double fall
 }  // namespace
 
 struct Engine::Impl {
-    std::unique_ptr<PatternAnalyzer> pattern;
-    std::unique_ptr<OpeningBook> book;
+    std::shared_ptr<PatternAnalyzer> pattern;
+    std::shared_ptr<OpeningBook> book;
     std::mt19937 rng;
     int opening_symmetry = 0;
     std::unique_ptr<Search> search;
@@ -793,6 +778,10 @@ struct Engine::Impl {
     bool loaded_position = false;
     std::optional<std::string> opening_source;
     std::optional<std::string> opening_detail;
+    // A verified tactical cutoff may have removed the live node's edges.
+    // Snapshot only the exact root moves already proved before this fork.
+    std::array<std::optional<Point>,3> assist_wins{};
+    std::optional<Search::PositionKey> assist_position;
     bool competition = false;
     std::optional<double> temperature_override;
 
@@ -807,6 +796,32 @@ struct Engine::Impl {
         build_search();
     }
 
+    // Copy the small incremental state, never the live search tree. The pattern
+    // tables and opening book are immutable during analysis.
+    Impl(const Impl& live, const Board& board)
+        : pattern(live.pattern), book(live.book), rng(live.rng),
+          opening_symmetry(live.opening_symmetry),
+          search(std::make_unique<Search>(*live.search)),
+          deep(std::make_unique<DeepSearch>(*search)), moves(live.moves),
+          searched_sides(live.searched_sides), loaded_position(live.loaded_position),
+          competition(live.competition), temperature_override(live.temperature_override) {
+        assist_position=live.search->position_bits();
+        for (int side : {BLACK,WHITE}) {
+            // The first cached line may be a longer chain. Prefer an
+            // already proved open four or double four on this exact board.
+            for (const auto& proof : tactical_wins(*live.search,side)) {
+                if (!proof.move || proof.winner!=side) continue;
+                if (!assist_wins[side]) assist_wins[side]=proof.move;
+                const auto [r,c]=*proof.move;
+                if (live.search->fork_bits(side)[r*SIZE+c]) {
+                    assist_wins[side]=proof.move;
+                    break;
+                }
+            }
+        }
+        deep->borrow_for_assist(*live.deep, board);
+    }
+
     void build_search() {
         search = make_search(*pattern);
         deep = std::make_unique<DeepSearch>(*search);
@@ -815,6 +830,8 @@ struct Engine::Impl {
     }
 
     void reset(std::span<const EngineMove> replay) {
+        assist_position.reset();
+        assist_wins={};
         searched_sides.fill(false);
         loaded_position = !replay.empty();
         build_search();
@@ -894,20 +911,20 @@ struct Engine::Impl {
 
     std::vector<Ranked> rank_search(Board& board, const WeightedPoints& points,
                                     int player, bool complete_scores, bool proven_vcf,
-                                    double temp_scale = 1.0) {
+                                    double temp_scale = 1.0, VcfPlan relief = {}) {
         const bool middle = loaded_position || searched_sides[player];
         set_temperature_kind(middle ? "middle_cold" : "opening_cold");
         const double cold = temperature_override.value_or(
             middle ? middle_cold_of(*deep) : opening_cold_of(*deep));
         auto cold_guard = begin_cold_temperature(*deep, cold * temp_scale);
 
-        Point first{0, 0};
-        bool has_first = false;
+        // 证明只对本次排序有效，异常退出时也要清除。
+        RootVcfGuard vcf_guard{*deep};
+        if (relief) deep->set_root_relief(DeepSearch::position_key(board), player, std::move(relief));
         if (proven_vcf && !points.empty()) {
-            first = points.front().first;
-            has_first = true;
+            deep->set_root_vcf(RootVcf{DeepSearch::position_key(board), player,
+                                       points.front().first});
         }
-        auto vcf_guard = begin_proven_vcf(*deep, board, player, first, has_first);
 
         std::vector<Ranked> ranked =
             deep->rank_candidates(board, points, player, complete_scores);
@@ -952,9 +969,108 @@ struct Engine::Impl {
         result.part1_opp_threat = threat_stats(board, 3 - player);
         result.part2_my_threat = threat_stats(board, player);
 
-        auto tactical_pair = tactical_candidates(*search, board, player, true);
+        // Preserve absolute win/block priority even when an old line exists.
+        if (!forbidden_root_move && !complete_scores &&
+            search->tactical_bits(player, Search::Tactical::Five).none() &&
+            search->tactical_bits(3-player, Search::Tactical::Five).none()) {
+            auto win=deep->inherited_win(board, player);
+            if (assist_position && assist_wins[player] &&
+                *assist_position==search->position_bits() && *assist_position==Search::position_key(board)) {
+                const auto [r,c]=*assist_wins[player];
+                if (board[r][c]==EMPTY) win=make_candidate(r,c,WIN_SCORE,STATE_WIN);
+            }
+            if (win) {
+                const Point move{win->r,win->c};
+                result.part3_candidates.type = "direct";
+                result.part3_candidates.reason = "inherited-win";
+                result.part3_candidates.points = WeightedPoints{{move,100.0}};
+                result.part4_result.type = "searched";
+                result.part4_result.move = move;
+                result.part4_result.ranked = {*win};
+                return result;
+            }
+        }
+        FourChains chains;
+        VcfPlan root_relief;
+        auto tactical_pair = tactical_candidates(*search, board, player, true,
+                                                  &root_relief, &chains);
         const std::string reason = normalize_reason(tactical_pair.first);
         WeightedPoints tactical = std::move(tactical_pair.second);
+        const bool ecd = reason == "opp-vcf" || reason == "opp-d33";
+        // 仅在没有正常解法时改选。备用着法不参与正常候选的胜负回传。
+        auto last_resort = [&](std::vector<Ranked>& rows) {
+            if (reason == "opp-five" || reason == "my-five" || !chains.complete) return;
+            if (!ecd) {
+                // 普通候选漏掉的强制胜线仍优先于拖延。
+                auto proof = collect_four_chains(*search, board, player, chains);
+                if (proof && proof != forbidden_root_move) {
+                    result.part3_candidates = {"direct", "my-vcf-proof", std::vector<Point>{*proof}};
+                    rows = {make_candidate(proof->first, proof->second, WIN_SCORE, STATE_WIN)};
+                    return;
+                }
+            }
+            const auto move = forcing_fallback(*search, board, player, forbidden_root_move, chains);
+            if (!move) return;
+            const auto [r, c] = *move;
+            auto it = std::find_if(rows.begin(), rows.end(), [&](const Ranked& row) {
+                return row.r == r && row.c == c;
+            });
+            if (it != rows.end()) {
+                std::rotate(rows.begin(), it, it + 1);
+            } else {
+                // 旧候选全部硬败，未参与评分的新起手不能继承别的着法的分数。
+                auto row = make_candidate(r, c, 0.0, STATE_NONE);
+                row.score_complete = false;
+                rows.insert(rows.begin(), row);
+                result.part4_result.all_candidates_checked = false;
+            }
+            const auto* original = std::get_if<WeightedPoints>(&result.part3_candidates.points);
+            result.part3_candidates.reason = "last-resort-four";
+            result.part3_candidates.type = "defense";
+            WeightedPoints choices{{*move, 100.0}};
+            for (const auto& row : rows) {
+                const Point point{row.r, row.c};
+                if (point != *move)
+                    choices.emplace_back(point, original ? tactical_weight_of(*original, point, 100.0) : 100.0);
+            }
+            result.part3_candidates.points = std::move(choices);
+        };
+        // 已闭合的胜证优先。解杀前缀和未完成的专项结果只能补充候选。
+        auto add_vct = [&](WeightedPoints& points) {
+            auto use_proof = [&]() {
+                auto proof = tactical_proof(*search,player,forbidden_root_move);
+                if (!proof || !proof->move) return false;
+                if (!has_point(points,*proof->move)) points.emplace_back(*proof->move,100.0);
+                return true;
+            };
+            if (use_proof()) return;
+            const auto start = std::chrono::steady_clock::now();
+            const auto repair = refresh_tactical_proofs(*search,board,player);
+            if (repair.repaired && use_proof()) return;
+            const int spent = int(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now()-start).count());
+            const auto vct = vct_search(*search,board,player,4096-repair.nodes,
+                                        std::max(0,100-spent),forbidden_root_move);
+            use_proof();
+            for (const auto& line : tactical_reliefs(*search,player)) {
+                if (auto now=vct.starts.find(line.move);
+                    now!=vct.starts.end() && now->second<VcfState::Relief) continue;
+                if (line.move!=forbidden_root_move && !has_point(points,line.move))
+                    points.emplace_back(line.move,100.0);
+            }
+            for (const auto& [move,state] : vct.initial_starts) {
+                if (!vct.starts.contains(move) && state >= VcfState::Relief && !has_point(points,move))
+                    points.emplace_back(move,100.0);
+            }
+            for (const auto& [move,state] : vct.starts) {
+                if (state >= VcfState::Relief && !has_point(points,move))
+                    points.emplace_back(move,100.0);
+            }
+        };
+        if (ecd) {
+            add_vct(tactical);
+            recover_defenses(*search,board,player,reason,tactical);
+        }
         const bool had_tactical = !tactical.empty();
         if (forbidden_root_move) {
             tactical.erase(std::remove_if(tactical.begin(), tactical.end(), [&](const auto& item) {
@@ -997,8 +1113,14 @@ struct Engine::Impl {
             result.part3_candidates.reason = reason;
             result.part3_candidates.points = WeightedPoints{};
             result.part4_result.type = "searched";
-            result.part4_result.no_alternative = forbidden_root_move.has_value();
+            if (forbidden_root_move) {
+                std::erase_if(ranked, [&](const Ranked& row) {
+                    return Point{row.r, row.c} == *forbidden_root_move;
+                });
+            }
             result.part4_result.all_candidates_checked = true;
+            last_resort(ranked);
+            result.part4_result.no_alternative = ranked.empty();
             if (!ranked.empty()) {
                 result.part4_result.move = Point{ranked[0].r, ranked[0].c};
             }
@@ -1044,6 +1166,7 @@ struct Engine::Impl {
                 if (forbidden_root_move && entry.first == *forbidden_root_move) continue;
                 put_weight(points, entry.first, entry.second);
             }
+            add_vct(points);
             if (book_move && (!forbidden_root_move || *book_move != *forbidden_root_move)) {
                 opening_source = std::string("candidate");
                 if (!has_point(points, *book_move)) {
@@ -1123,14 +1246,33 @@ struct Engine::Impl {
             }
         }
 
+        if (!complete_scores && (reason.empty() || ecd)) {
+            auto proof = tactical_proof(*search,player,forbidden_root_move);
+            if (proof && proof->move && has_point(points,*proof->move)) {
+                const auto [r,c] = *proof->move;
+                set_temperature_kind("hard_terminal");
+                result.part4_result.type = "searched";
+                result.part4_result.move = *proof->move;
+                result.part4_result.ranked.push_back(make_candidate(r,c,1e9,1));
+                result.part4_result.all_candidates_checked = points.size() == 1;
+                return result;
+            }
+        }
         const std::size_t expected_count = points.size();
         std::vector<Ranked> ranked = rank_search(
-            board, points, player, complete_scores, reason == "my-vcf-proof", effective_scale);
+            board, points, player, complete_scores, reason == "my-vcf-proof",
+            effective_scale, std::move(root_relief));
         result.part4_result.type = "searched";
+        result.part4_result.all_candidates_checked = (expected_count > 0 && ranked.size() >= expected_count);
+        if (result.part4_result.all_candidates_checked &&
+            std::all_of(ranked.begin(), ranked.end(), [](const Ranked& row) {
+                return row.state == STATE_LOSE && row.score_complete;
+            })) {
+            last_resort(ranked);
+        }
         if (!ranked.empty()) {
             result.part4_result.move = Point{ranked[0].r, ranked[0].c};
         }
-        result.part4_result.all_candidates_checked = (expected_count > 0 && ranked.size() >= expected_count);
         result.part4_result.no_alternative = forbidden_root_move.has_value() && ranked.empty();
         result.part4_result.ranked = std::move(ranked);
         return result;
@@ -1138,7 +1280,12 @@ struct Engine::Impl {
 };
 
 Engine::Engine() : impl_(std::make_unique<Impl>()) {}
+Engine::Engine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 Engine::~Engine() = default;
+
+std::unique_ptr<Engine> Engine::fork_assist(const Board& board) const {
+    return std::unique_ptr<Engine>(new Engine(std::make_unique<Impl>(*impl_, board)));
+}
 
 void Engine::reset() {
     impl_->reset(std::span<const EngineMove>{});
@@ -1150,6 +1297,7 @@ void Engine::reset(std::span<const EngineMove> moves) {
 
 void Engine::on_move(Board& board, int r, int c, int player) {
     impl_->on_move(board, r, c, player);
+    discover_tactical_proofs(*impl_->search,board);
 }
 
 Point Engine::compute_move(Board& board, int player) {

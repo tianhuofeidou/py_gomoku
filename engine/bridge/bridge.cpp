@@ -1,6 +1,8 @@
 #include "bridge.hpp"
+#include "engine/cancellation.hpp"
 
 #include "json.hpp"
+#include "leaf/leaf.hpp"
 
 #if __has_include("engine/engine.hpp")
 #include "engine/engine.hpp"
@@ -72,6 +74,11 @@ struct Session {
     std::optional<int> winner;
     int human_player = BLACK;
     std::unique_ptr<Engine> engine;
+    struct Assist {
+        std::unique_ptr<Engine> branch;
+        Json response;
+    };
+    std::optional<Assist> assist;
 };
 
 std::mutex& registry_mutex() {
@@ -79,8 +86,15 @@ std::mutex& registry_mutex() {
     return mutex;
 }
 
-std::unordered_map<std::string, std::unique_ptr<Session>>& registry() {
-    static std::unordered_map<std::string, std::unique_ptr<Session>> sessions;
+struct Slot {
+    std::mutex serial;
+    std::unique_ptr<Session> session;
+    // Access to the pointer is protected by registry_mutex, never by serial.
+    std::shared_ptr<std::atomic_bool> generation;
+};
+
+auto& registry() {
+    static std::unordered_map<std::string, std::shared_ptr<Slot>> sessions;
     return sessions;
 }
 
@@ -521,6 +535,7 @@ MoveBatch batch_from_existing(const Session& session) {
 
 void replay_engine(Session& session, const std::vector<EngineMove>& moves) {
     if (!session.engine) session.engine = std::make_unique<Engine>();
+    session.assist.reset();
     session.engine->reset(std::span<const EngineMove>(moves));
 }
 
@@ -545,7 +560,7 @@ void attach_engine_decision(Json& response, Engine& engine, const Board& board,
 
 // ---------- 协议动作 ----------
 
-Json handle_reset(const Json& request, const std::string& session_id) {
+Json handle_reset(const Json& request, const std::string& session_id, Slot& slot) {
     int human = BLACK;
     std::string error;
     if (!parse_human_player(request, human, error)) {
@@ -557,7 +572,7 @@ Json handle_reset(const Json& request, const std::string& session_id) {
     session->engine = std::make_unique<Engine>();
     Json response = base_response("reset", session_id, true, std::nullopt);
     attach_state(response, *session);
-    registry()[session_id] = std::move(session);
+    slot.session = std::move(session);
     return response;
 }
 
@@ -587,6 +602,8 @@ Json handle_move(const Json& request, const std::string& session_id, Session& se
         return error_response("move", session_id, "该位置已有棋子");
     }
 
+    // Discard the whole overlay before either accepting or ignoring the hint.
+    session.assist.reset();
     session.board[r][c] = player;
     try {
         if (!session.engine) session.engine = std::make_unique<Engine>();
@@ -609,7 +626,8 @@ Json handle_move(const Json& request, const std::string& session_id, Session& se
     return response;
 }
 
-Json handle_analyze(const Json& request, const std::string& session_id, Session& session) {
+Json handle_analyze(const Json& request, const std::string& session_id, Session& session,
+                    const std::atomic_bool& cancelled) {
     int player = current_player_of(session);
     bool has_player = false;
     std::string error;
@@ -664,11 +682,35 @@ Json handle_analyze(const Json& request, const std::string& session_id, Session&
         }
     }
 
+    bool active_play = false;
     try {
+        SearchCancellation guard(cancelled);
+        SearchCancellation::check();
         if (!session.engine) session.engine = std::make_unique<Engine>();
         // 分析使用棋盘副本；真实棋盘、着法与胜负只由 move/undo/rebuild/reset 改变。
         Board analysis_board = session.board;
-        const TurnAnalysis analysis = session.engine->analyze_turn(analysis_board, player, false, forbidden, temp_scale);
+        std::string purpose;
+        if (const auto* field = request.find("purpose"); field && !field->is_null() &&
+            (!field->get_string(purpose) || (purpose != "assist" && purpose != "play"))) {
+            return error_response("analyze", session_id, "invalid purpose");
+        }
+        const bool assist = purpose == "assist";
+        if (assist && (forbidden || temp_scale != 1.0))
+            return error_response("analyze", session_id, "assist requires default search options");
+        if (assist && session.assist) return session.assist->response;
+        struct RestoreStats {
+            std::optional<LeafEvalStats> saved;
+            ~RestoreStats() { if (saved) leaf_eval_stats() = std::move(*saved); }
+        } stats;
+        std::unique_ptr<Engine> branch;
+        if (assist) {
+            stats.saved = leaf_eval_stats();
+            branch = session.engine->fork_assist(analysis_board);
+        }
+        Engine& target = branch ? *branch : *session.engine;
+        active_play = !assist;
+        const TurnAnalysis analysis = target.analyze_turn(analysis_board, player, false, forbidden, temp_scale);
+        SearchCancellation::check();
         std::optional<Point> move = analysis.part4_result.move;
         if (move && (move->first < 0 || move->first >= SIZE || move->second < 0
                      || move->second >= SIZE
@@ -687,8 +729,20 @@ Json handle_analyze(const Json& request, const std::string& session_id, Session&
         }
         Json response = base_response("analyze", session_id, true, std::nullopt);
         attach_state(response, session);
-        attach_engine_decision(response, *session.engine, session.board, player, analysis,
+        attach_engine_decision(response, target, session.board, player, analysis,
                                EngineMove{move->first, move->second, player});
+        if (assist) {
+            response["assist"] = true;
+            response["inherited_win"] = analysis.part3_candidates.reason == "inherited-win";
+            session.assist.emplace(Session::Assist{std::move(branch), response});
+        }
+        return response;
+    } catch (const SearchCancelled&) {
+        // A hint owns its fork. For live searches discard partially expanded
+        // nodes and reconstruct from committed moves after removing the guard.
+        if (active_play) replay_engine(session, session.moves);
+        auto response = error_response("analyze", session_id, "search cancelled");
+        response["cancelled"] = true;
         return response;
     } catch (const std::exception& exception) {
         return error_response("analyze", session_id,
@@ -714,6 +768,7 @@ Json handle_undo(const Json& request, const std::string& session_id, Session& se
     if (by != "human" && by != "ai" && by != "last") {
         return error_response("undo", session_id, "by 必须为 human、ai 或 last");
     }
+    if (session.human_player != human) session.assist.reset();
     session.human_player = human;
 
     std::size_t cut = session.moves.size();
@@ -784,75 +839,80 @@ Json handle_rebuild(const Json& request, const std::string& session_id, Session&
     return response;
 }
 
-Json handle_close(const std::string& session_id) {
-    Json response = base_response("close", session_id, true, std::nullopt);
-    auto& sessions = registry();
-    const auto it = sessions.find(session_id);
-    if (it != sessions.end()) {
-        attach_state(response, *it->second);
-        sessions.erase(it);
+std::string execute(const Json& request, const std::string& op, const std::string& id,
+                    const std::shared_ptr<Slot>& slot, const std::shared_ptr<std::atomic_bool>& flag) {
+    std::lock_guard lock(slot->serial);
+    try {
+        if (op == "reset") return handle_reset(request, id, *slot).dump();
+        if (op == "close") {
+            auto response = base_response("close", id, true, std::nullopt);
+            if (slot->session) attach_state(response, *slot->session);
+            slot->session.reset();
+            return response.dump();
+        }
+        if (!slot->session) {
+            auto fresh = std::make_unique<Session>();
+            fresh->engine = std::make_unique<Engine>();
+            slot->session = std::move(fresh);
+        }
+        auto& session = *slot->session;
+        if (op == "move") return handle_move(request, id, session).dump();
+        if (op == "analyze") return handle_analyze(request, id, session, *flag).dump();
+        if (op == "undo") return handle_undo(request, id, session).dump();
+        return handle_rebuild(request, id, session).dump();
+    } catch (const std::exception& e) {
+        return error_response(op, id, e.what()).dump();
     }
-    return response;
-}
-
-Session& ensure_session(const std::string& session_id) {
-    auto& sessions = registry();
-    auto it = sessions.find(session_id);
-    if (it != sessions.end()) return *it->second;
-    auto session = std::make_unique<Session>();
-    session->engine = std::make_unique<Engine>();
-    Session& ref = *session;
-    sessions.emplace(session_id, std::move(session));
-    return ref;
 }
 
 }  // namespace
 
-std::string handle_json(const std::string& request) {
-    std::lock_guard<std::mutex> lock(registry_mutex());
-    std::string op;
-    std::string session_id;
+std::function<std::string()> prepare_request(const std::string& request) {
+    std::string op, id, error;
+    auto ready = [](Json response) {
+        return [response = std::move(response)] { return response.dump(); };
+    };
     try {
-        const Json parsed = Json::parse(request);
-        if (!parsed.is_object()) {
-            return error_response("", "", "请求必须为 JSON 对象").dump();
-        }
-        const Json* op_value = parsed.find("op");
-        if (!op_value || !op_value->get_string(op) || op.empty()) {
-            return error_response("", "", "缺少字符串字段: op").dump();
-        }
-        std::string error;
-        if (!parse_session_id(parsed, session_id, error)) {
-            return error_response(op, "", error).dump();
-        }
+        auto parsed = Json::parse(request);
+        if (!parsed.is_object()) return ready(error_response("", "", "请求必须为 JSON 对象"));
+        const Json* field = parsed.find("op");
+        if (!field || !field->get_string(op) || op.empty())
+            return ready(error_response("", "", "缺少字符串字段: op"));
+        if (!parse_session_id(parsed, id, error)) return ready(error_response(op, "", error));
+        if (op != "reset" && op != "move" && op != "undo" && op != "rebuild" &&
+            op != "close" && op != "cancel" && op != "analyze")
+            return ready(error_response(op, id, "未知 op: " + op));
 
-        if (op == "reset") {
-            return handle_reset(parsed, session_id).dump();
+        std::lock_guard lock(registry_mutex());
+        auto& sessions = registry();
+        auto it = sessions.find(id);
+        if (op != "analyze" && it != sessions.end()) {
+            auto& flag = it->second->generation;
+            if (flag) flag->store(true, std::memory_order_relaxed);
+            flag.reset();
         }
-        if (op == "close") {
-            return handle_close(session_id).dump();
-        }
-        if (op == "move") {
-            Session& session = ensure_session(session_id);
-            return handle_move(parsed, session_id, session).dump();
-        }
-        if (op == "analyze") {
-            Session& session = ensure_session(session_id);
-            return handle_analyze(parsed, session_id, session).dump();
-        }
-        if (op == "undo") {
-            Session& session = ensure_session(session_id);
-            return handle_undo(parsed, session_id, session).dump();
-        }
-        if (op == "rebuild") {
-            Session& session = ensure_session(session_id);
-            return handle_rebuild(parsed, session_id, session).dump();
-        }
-        return error_response(op, session_id, "未知 op: " + op).dump();
-    } catch (const std::exception& exception) {
-        return error_response(op, session_id,
-                              std::string("invalid request: ") + exception.what()).dump();
+        if (op == "cancel") return ready(base_response(op, id, true, std::nullopt));
+        if (it == sessions.end()) it = sessions.emplace(id, std::make_shared<Slot>()).first;
+        auto slot = it->second;
+        if (op == "analyze" && !slot->generation)
+            slot->generation = std::make_shared<std::atomic_bool>(false);
+        auto flag = slot->generation;
+        return [slot, flag, parsed = std::move(parsed), op, id] {
+            auto result = execute(parsed, op, id, slot, flag);
+            if (op == "close") {
+                std::lock_guard lock(registry_mutex());
+                // A later queued request must keep using this same slot.
+                if (slot.use_count() == 2) registry().erase(id);
+            }
+            return result;
+        };
+    } catch (const std::exception& e) {
+        return ready(error_response(op, id, std::string("invalid request: ") + e.what()));
     }
+}
+
+std::string handle_json(const std::string& request) {
+    return prepare_request(request)();
 }
 
 }  // namespace gomoku

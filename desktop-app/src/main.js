@@ -1,3 +1,38 @@
+import {
+  createMemoryState,
+  loadMemoryState,
+  saveMemoryState,
+  clearPersistedMemory,
+  canonicalOpeningKey,
+  openingEntryBias,
+  shouldProtectMemoryChoice,
+  rerankCandidatesByMemory,
+  effectiveStrength,
+  canRequestProactiveResign,
+  createSustainedTracking,
+  evaluateSustainedLossRound,
+  evaluateHumanTurnEvent,
+  immediateFivePoints,
+  settleMemoryGame,
+  memoryInfluencesPly,
+  shouldAttemptBookExplore,
+  bookExploreProbability,
+  canBookExploreCompare,
+  truncateOpeningSnapshots,
+  rollbackTrackerEvents,
+} from "./memory.js";
+import { createPetEvents, maySpeak } from "./pet-events.js";
+
+import { desktopPrompt } from "./controls.js";
+import { MatchScenes, clearForm } from "./match-scenes.js";
+
+let matchScenes = new MatchScenes();
+function matchMood(key) {
+  if (["H01","H03A","H03B","H06A","C07","A07B"].includes(key)) return "panic";
+  if (["A03A","A05","B02B","H02","C02A","C09A"].includes(key)) return "think";
+  if (["B03A","B05A","H06B","H04","H05","A02","A03B","A06","A08","A07A","A10","C03B"].includes(key)) return "smug";
+  return "idle";
+}
 const SIZE = 15;
 const app = document.querySelector("#app");
 
@@ -21,6 +56,7 @@ const savedPrefs = loadJson("qifeng-prefs-v2", {
   showPet: true,
   petBanter: true,
   petProactive: true,
+  memoryEnabled: true,
 });
 
 const savedPet = loadJson("qifeng-pet-pos-v2", {
@@ -77,6 +113,10 @@ const state = {
   showPet: savedPrefs.showPet,
   petBanter: savedPrefs.petBanter,
   petProactive: savedPrefs.petProactive,
+  memoryEnabled: savedPrefs.memoryEnabled !== false,
+  memory: createMemoryState(),
+  memoryEpoch: 0,
+  gameTracker: null,
   confirmAction: null,
   settingsNotice: "",
   winner: null,
@@ -122,6 +162,9 @@ const state = {
   humanWasWinning: false,
   preserveSpeechOnce: false,
   gameGen: 0,
+  analyzeInFlight: new Map(),
+  analysisSeq: 0,
+  analyzing: false,
   needsEngineReset: false,
   error: null,
   petMenuOpen: false,
@@ -130,9 +173,73 @@ const state = {
   petThinkDelayTimer: null,
   petSpeech: "",
   petSpeechTimer: null,
+  petSpeechPriority: 9,
+  petSpeechUntil: 0,
+  petSpeechKey: "",
+  sceneGame: null,
+  petLastActiveAt: Date.now(),
+  petDizzyRecoveredAt: 0,
+  g19Timer: null,
+  petPlayClockAt: 0,
+  petMidnightDay: "",
+  petG09Timers: [],
+  petEndDay: "",
   petPos: savedPet,
   affinity: savedAffinity,
 };
+
+function freshSceneGame() {
+  return {
+    assistMissStreak: 0,
+    pendingMissedSuggestion: null,
+    adoptedSuggestion: null,
+    d03Verdict: null,
+    d04: false,
+    assistTurnLog: [],
+    localAssistLog: [],
+    menuToggleCount: 0,
+    menuHadAnalyze: false,
+    aiResignRequested: false,
+    aiResignRejected: false,
+    aiUndoAccepted: false,
+    humanUndid: false,
+    aiUndid: false,
+    undoLastRemoved: null,
+    undoRepeatPly: 0,
+    humanRejectedAiDraw: false,
+    aiRejectedHumanDraw: false,
+    recentAnalysisAdvantage: false,
+    rejectedTypes: [],
+    lastTauntPly: null,
+    lastTauntKind: null,
+    lastPraisePly: null,
+    lossAt: 0,
+    lossPokeDone: false,
+    aiWon: false,
+    lastDizzyAt: 0,
+    i01Pending: false,
+    i08Pending: null,
+    i08Confirmed: false,
+    firstLossSnapshot: true,
+    maxLossStreak: 0,
+    lastAiWasLosing: false,
+    escapes: 0,
+    j09Eligible: false,
+    analysisError: false,
+    endingSpecific: false,
+    g12Opened: false,
+    g13Done: false,
+    playerMoveGaps: [],
+    humanTurnRequested: {},
+    lastHumanRequestTurn: null,
+    localLastRequestPlayer: null,
+    adoptedCoord: null,
+    adoptedPly: null,
+  };
+}
+state.sceneGame = freshSceneGame();
+
+state.gameTracker = freshGameTracker(state.memoryEpoch, state.memoryEnabled);
 
 const boardEl = () => document.querySelector("#board");
 const playerName = (p) => (p === 1 ? "黑" : "白");
@@ -170,6 +277,12 @@ function addAffinity(delta) {
   state.affinity.points = next;
   localStorage.setItem("qifeng-affinity-v2", JSON.stringify(state.affinity));
   const afterTier = getAffinityTier();
+  const affinitySceneKey = petEvents.noteAffinityPoints(next, afterTier.lv, beforeTier.lv);
+  if (affinitySceneKey) {
+    setTimeout(() => {
+      if (!state.busy && !state.pendingRequest) scene(affinitySceneKey, "idle");
+    }, 500);
+  }
   if (applied > 0 && afterTier.lv > beforeTier.lv) {
     const upgradeLines = {
       2: [
@@ -224,6 +337,7 @@ function savePrefs() {
     showPet: state.showPet,
     petBanter: state.petBanter,
     petProactive: state.petProactive,
+    memoryEnabled: state.memoryEnabled !== false,
   }));
 }
 
@@ -254,11 +368,42 @@ function savePetPos() {
   localStorage.setItem("qifeng-pet-pos-v2", JSON.stringify(state.petPos));
 }
 
+// Keep native board mutations ordered even if the player leaves a game mid-command.
+// Analysis is intentionally outside this queue so an assist never holds up a move.
+let boardWrite = Promise.resolve();
 async function call(command, args = {}) {
   if (!window.__TAURI__?.core?.invoke) {
     throw new Error("请在棋逢小鲸桌面应用中运行");
   }
-  return window.__TAURI__.core.invoke(command, args);
+  const invoke = () => window.__TAURI__.core.invoke(command, args);
+  if (command === "cancel_search") {
+    const result = boardWrite.then(() => invoke());
+    boardWrite = result.catch(() => {});
+    return result;
+  }
+  if (!["reset", "move_stone", "undo", "rebuild"].includes(command)) {
+    if (command !== "analyze") return invoke();
+    const gen = state.gameGen;
+    state.analyzeInFlight.set(gen, (state.analyzeInFlight.get(gen) || 0) + 1);
+    try {
+      return await invoke();
+    } catch (err) {
+      const message = typeof err === "string" ? err : err?.message ?? String(err);
+      if (state.gameGen !== gen && /search cancelled/i.test(message)) return null;
+      throw err;
+    } finally {
+      const left = (state.analyzeInFlight.get(gen) || 1) - 1;
+      if (left > 0) state.analyzeInFlight.set(gen, left);
+      else state.analyzeInFlight.delete(gen);
+    }
+  }
+  const gen = state.gameGen;
+  const result = boardWrite.then(() => {
+    if (state.gameGen !== gen) throw new Error("已切换对局");
+    return invoke();
+  });
+  boardWrite = result.catch(() => {});
+  return result;
 }
 
 function pick(list) {
@@ -348,7 +493,7 @@ function scheduleThinkMood(delayMs = 450) {
   state.petThinkDelayTimer = setTimeout(() => {
     state.petThinkDelayTimer = null;
     if (state.busy || state.replay?.busy) {
-      if (!state.preserveSpeechOnce) clearSpeech();
+      if (!state.preserveSpeechOnce && state.petSpeechPriority > 1) clearSpeech();
       state.preserveSpeechOnce = false;
       if (state.petMood !== "dizzy") setPetMood("think");
     }
@@ -398,9 +543,24 @@ function clearThinkMood() {
     state.thinkElapsedTimer = null;
   }
   state.thinkingSeconds = 0;
+  state.thinkApologyShown = false;
   if (state.petMood === "think") {
     setPetMood("idle");
   }
+}
+
+function cancelActiveAnalysis() {
+  if (!state.analyzing) return;
+  state.analysisSeq += 1;
+  state.analyzing = false;
+  state.busy = false;
+  state.dizzyHoldUntil = 0;
+  state.suggestion = null;
+  state.lastEval = null;
+  clearThinkMood();
+  clearSpeech();
+  if (state.petMood === "think" || state.petMood === "dizzy") setPetMood("idle");
+  updateStatusSubDom();
 }
 
 function clearSpeech() {
@@ -408,21 +568,55 @@ function clearSpeech() {
     clearTimeout(state.petSpeechTimer);
     state.petSpeechTimer = null;
   }
+  state.petSpeechUntil = 0;
+  state.petSpeechPriority = 9;
+  state.petSpeechKey = "";
   if (state.petSpeech) {
     state.petSpeech = "";
     updatePetDom();
   }
 }
 
-function speak(text, mood = "idle", ms = 4200) {
+function speak(text, mood = "idle", ms = 4200, priority = 3) {
   if (!state.showPet) return;
-  if (mood) setPetMood(mood, mood === "think" ? 0 : ms);
-  if (!state.petBanter) return;
-  state.petSpeech = text;
+  const active = state.petSpeech && state.petSpeechUntil > Date.now();
+  if (!maySpeak(priority, active ? state.petSpeechPriority : null, state.pendingRequest)) return;
+  if (!state.petBanter) {
+    if (mood) setPetMood(mood, mood === "think" && state.busy ? 0 : ms);
+    return;
+  }
+  speakScene(text, mood, ms, priority, "");
+}
+
+function speakResult(text, mood, ms) {
+  speak(text, mood, ms, 1);
+}
+
+function speakScene(text, mood, ms, priority, key) {
+  if (!state.showPet || !state.petBanter) return;
+  if (mood) setPetMood(mood, mood === "think" && state.busy ? 0 : ms);
+  state.petSpeech = desktopPrompt(text);
+  state.petSpeechPriority = priority;
+  state.petSpeechUntil = Date.now() + ms;
+  state.petSpeechKey = key;
   if (state.petSpeechTimer) clearTimeout(state.petSpeechTimer);
   updatePetDom();
+  if (key && (state.page === "settings" || state.page === "records")) {
+    state.settingsNotice = state.petSpeech;
+    render();
+    const notice = state.petSpeech;
+    setTimeout(() => {
+      if (state.settingsNotice === notice) {
+        state.settingsNotice = "";
+        if (state.page === "settings" || state.page === "records") render();
+      }
+    }, Math.min(ms, 3600));
+  }
   state.petSpeechTimer = setTimeout(() => {
     state.petSpeech = "";
+    state.petSpeechUntil = 0;
+    state.petSpeechPriority = 9;
+    state.petSpeechKey = "";
     updatePetDom();
   }, ms);
 }
@@ -493,6 +687,238 @@ function pickFresh(list) {
     state.usedLines.delete(oldest);
   }
   return chosen;
+}
+
+const petEvents = createPetEvents({
+  hasRequest: () => Boolean(state.pendingRequest),
+  random: () => Math.random(),
+  isVoiceOn: () => Boolean(state.petBanter),
+  isShown: () => Boolean(state.showPet),
+  getLevel: () => getAffinityTier().lv,
+  getSpeech: () => state.petSpeech,
+  getSpeechUntil: () => state.petSpeechUntil,
+  getSpeechPriority: () => state.petSpeechPriority,
+  speakLine: (text, mood, ms, priority, key) => speakScene(text, mood, ms, priority, key),
+});
+
+// 供其他事件组（ABCH 等）复用：返回是否确实播出。
+function scene(key, mood = "idle", opts = {}) {
+  const options = { turnId: state.moves.length, ...opts };
+  return petEvents.play(key, mood, options);
+}
+
+function sceneWithFallback(primary, fallback, mood = "idle", opts = {}) {
+  const options = { turnId: state.moves.length, ...opts };
+  return petEvents.play(primary, mood, options) || petEvents.play(fallback, mood, options);
+}
+
+function sceneMemoryAllowed() {
+  return state.memoryEnabled !== false && state.gameTracker?.learningEligible !== false;
+}
+
+function sceneTurnId() {
+  return state.moves.length;
+}
+
+function queueG19(key) {
+  if (state.g19Timer) clearTimeout(state.g19Timer);
+  state.g19Timer = setTimeout(() => {
+    state.g19Timer = null;
+    scene(key, "idle", { turnId: `g19-${Date.now()}` });
+  }, 350);
+}
+
+function sceneRollback(newLen) {
+  petEvents.rollback(newLen);
+  const sg = state.sceneGame;
+  if (!sg) return;
+  if (sg.pendingMissedSuggestion && sg.pendingMissedSuggestion.ply > newLen) sg.pendingMissedSuggestion = null;
+  if (sg.adoptedSuggestion && sg.adoptedSuggestion.ply > newLen) { sg.adoptedSuggestion = null; sg.adoptedCoord = null; sg.adoptedPly = null; }
+  if (sg.i08Pending && sg.i08Pending.ply > newLen) sg.i08Pending = null;
+  if (sg.aiResignRejected && newLen < (sg.aiResignRejectPly || 0)) sg.aiResignRejected = false;
+  if (sg.j04 && sg.j04.ply > newLen) sg.j04 = null;
+  sg.lastAiWasLosing = false;
+}
+
+function processAiRoundScenes(info) {
+  const sg = state.sceneGame;
+  if (!sg || !info || state.mode !== "ai") return;
+  const round = info.round || {};
+  const tracking = round.tracking || {};
+  const eventType = round.eventType || "";
+  const ev = info.ev || {};
+  const memoryOn = sceneMemoryAllowed();
+  const burning = eventType === "losing_pending" || eventType === "sustained_created" || eventType === "sustained_maintained" || eventType === "sustained_held";
+  if (!memoryOn) {
+    sg.j04 = null;
+    sg.lastAiWasLosing = burning || (tracking.inSustained && tracking.consecutiveLosing > 0);
+    return;
+  }
+  if (info.assistExcluded || !ev.allCandidatesChecked || ev.openingSource === "book" ||
+      !ev.ranked?.length || ev.ranked.some(row => row.score_complete !== true)) {
+    sg.j04 = null;
+    sg.lastAiWasLosing = false;
+    return;
+  }
+  const streak = tracking.consecutiveLosing || 0;
+  if (streak > 0) sg.maxLossStreak = Math.max(sg.maxLossStreak || 0, streak);
+  sg.lastAiWasLosing = burning || (tracking.inSustained && streak > 0);
+
+  // I08：未采纳建议后，独立正常回合确认脱险（排除辅助回合）。
+  if (sg.i08Pending && !info.assistExcluded && sg.i08Pending.actualPly && sg.i08Pending.actualPly > sg.i08Pending.ply && state.moves.length >= sg.i08Pending.actualPly) {
+    if (ev.allCandidatesChecked === true && ev.openingSource !== "book" && ev.aiState !== -1 && !info.assistExcluded) {
+      sg.i08Confirmed = true;
+    }
+  }
+
+  // 持续全败刚解除：安排 1-3 个正常 AI 回合并复核后再播 J04/J06。
+  if (eventType === "resolved" || eventType === "resolved_direct_ai_hard_win") {
+    const hiddenOk = !sg.aiResignRequested && !sg.aiResignRejected && ev.aiState !== -1;
+    if (hiddenOk) {
+      sg.escapes = (sg.escapes || 0) + 1;
+      sg.j09Eligible = true;
+      sg.j04 = {
+        gen: state.gameGen,
+        dueIn: 1 + Math.floor(Math.random() * 3),
+        roll: Math.random() < 0.4,
+        ply: state.moves.length,
+        escapes: sg.escapes,
+      };
+    } else {
+      sg.j04 = null;
+    }
+    return;
+  }
+  // 刚解除又陷入：撤掉待播 J04/J06。
+  if (eventType === "sustained_created" && (sg.escapes || 0) > 0) {
+    sg.j04 = null;
+    scene("J05", "idle", { hidden: true, prob: 0.35, chain: `j05-${state.gameGen}-${tracking.streakStartPly ?? state.moves.length}`, turnId: `j05-${state.moves.length}`, mood: "idle" });
+    return;
+  }
+  const stillLosing = tracking.inSustained || burning || streak > 0;
+  if (stillLosing) {
+    sg.j04 = null;
+    if (tracking.inSustained && streak >= 3 && !sg.aiResignRejected) {
+      const gaps = sg.playerMoveGaps || [];
+      const recent = gaps.slice(-3);
+      let key = "J01";
+      if (recent.length >= 3 && recent.every((g) => g <= 1500) && gaps[gaps.length - 1] <= 1500) key = "J02";
+      else if (gaps.length && gaps[gaps.length - 1] >= 8000) key = "J03";
+      const chain = `streak-${state.gameGen}-${tracking.streakStartPly ?? tracking.firstStartPly ?? "x"}`;
+      scene(key, key === "J03" ? "think" : "idle", { hidden: true, prob: 0.14, chain, turnId: `j-${state.moves.length}` });
+    } else if (sg.aiResignRejected && tracking.inSustained && (streak >= 3 || (tracking.maintainedCount || 0) >= 1)) {
+      const chain = `streak-${state.gameGen}-${tracking.streakStartPly ?? "x"}`;
+      scene("J07", "think", { hidden: true, prob: 0.35, chain, turnId: `j07-${state.moves.length}` });
+    }
+    return;
+  }
+  // 已取消公开认输请求的局不走隐瞒线。
+  if (sg.aiResignRequested || sg.aiResignRejected) {
+    sg.j04 = null;
+    return;
+  }
+  // 偶尔在普通平稳回合也用相同语气，避免把气泡当成局势提示。
+  if (!sg.j04 && state.moves.length >= 12 && !sg.coverPlayed && Math.random() < 0.04) {
+    const key = !sg.reliefPlayed && Math.random() < 0.5 ? "J04" : "J01";
+    sg.coverPlayed = scene(key, "idle");
+    if (sg.coverPlayed && key === "J04") sg.reliefPlayed = true;
+  }
+  if (sg.j04 && sg.j04.gen === state.gameGen) {
+    sg.j04.dueIn -= 1;
+    if (sg.j04.dueIn <= 0) {
+      const pending = sg.j04;
+      sg.j04 = null;
+      if (!sg.reliefPlayed && pending.roll && ev.aiState !== -1 && !petIsSustainedLosing() && state.winner === null && !state.pendingRequest && !state.analyzing) {
+        const key = (sg.escapes || 0) >= 2 ? "J06" : "J04";
+        sg.reliefPlayed = scene(key, "idle", { turnId: `j04-${state.moves.length}` });
+      }
+    }
+  }
+}
+
+function clearPetG09Timers() {
+  for (const t of state.petG09Timers || []) clearTimeout(t);
+  state.petG09Timers = [];
+}
+
+function scheduleG09() {
+  clearPetG09Timers();
+  const gen = state.gameGen;
+  if (!state.started) {
+    state.petG09Timers.push(setTimeout(() => {
+      if (state.gameGen !== gen || state.started || state.page !== "game") return;
+      scene("G09A", "idle", { turnId: `g09-${gen}-a` });
+    }, 90000));
+  }
+  if (state.winner !== null) {
+    state.petG09Timers.push(setTimeout(() => {
+      if (state.gameGen !== gen || state.winner === null || state.page !== "game") return;
+      scene("G09B", "idle", { turnId: `g09-${gen}-b` });
+    }, 60000));
+  }
+}
+
+function petMaybeE10() {
+  const sg = state.sceneGame;
+  if (!sg) return;
+  const types = Array.from(new Set(sg.rejectedTypes || []));
+  if (types.length >= 2 && !sg.e10Played) {
+    if (scene("E10", "panic", { turnId: `e10-${state.moves.length}` })) sg.e10Played = true;
+  }
+}
+
+function petChurn(kind) {
+  const now = Date.now();
+  const h = petEvents.getHistory();
+  const arr = (h.churnLog || []).filter((x) => x && now - x.at < 120000);
+  arr.push({ at: now, kind });
+  h.churnLog = arr;
+  petEvents.saveHistory();
+  if (arr.length >= 3) {
+    h.churnLog = [];
+    petEvents.saveHistory();
+    return true;
+  }
+  return false;
+}
+
+function petIsSustainedLosing() {
+  const t = state.gameTracker?.tracking;
+  return Boolean(t && (t.inSustained || t.consecutiveLosing >= 2));
+}
+
+function petFindFive(player) {
+  if (!player) return null;
+  const board = new Map();
+  for (const m of state.moves) board.set(`${m.r},${m.c}`, m.player);
+  const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]];
+  for (const m of state.moves) {
+    if (m.player !== player) continue;
+    for (const [dr, dc] of dirs) {
+      const pts = [m];
+      for (const sign of [1, -1]) {
+        let r = m.r + dr * sign, c = m.c + dc * sign;
+        while (board.get(`${r},${c}`) === player) {
+          pts.push({ r, c });
+          r += dr * sign; c += dc * sign;
+        }
+      }
+      if (pts.length >= 5) return pts.slice(0, 5);
+    }
+  }
+  return null;
+}
+
+function petRectCoversPoint(rect, pt) {
+  if (!rect || !pt) return false;
+  const canvas = boardEl();
+  if (!canvas) return false;
+  const brect = canvas.getBoundingClientRect();
+  if (brect.width <= 0) return false;
+  const cell = brect.width / SIZE;
+  const x = brect.left + cell / 2 + pt.c * cell;
+  const y = brect.top + cell / 2 + pt.r * cell;
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
 
 function getDailyGreeting() {
@@ -568,6 +994,7 @@ function banterOnAiMove(ev) {
     state.banterZone = zone;
     state.banterStage = 1;
     state.lastBanterPly = ply;
+    if (state.sceneGame) { state.sceneGame.hadReversal = true; state.sceneGame.reversalStep = ply; }
     const lines = tier.lv <= 2
       ? [
           "等等！！刚才明明是小鲸占优，你怎么突然掏出这一手？！",
@@ -591,6 +1018,7 @@ function banterOnAiMove(ev) {
     state.banterZone = zone;
     state.banterStage = 1;
     state.lastBanterPly = ply;
+    if (state.sceneGame) { state.sceneGame.hadReversal = true; state.sceneGame.reversalStep = ply; state.sceneGame.lastTauntPly = ply; state.sceneGame.lastTauntKind = "reverse"; }
     const lines = tier.lv <= 2
       ? [
           "哈哈，刚才那步漏防了吧？这波翻盘小鲸笑纳啦～",
@@ -699,6 +1127,7 @@ function banterOnAiMove(ev) {
             "再撑两步也挡不住咯，准备好下一局吧！",
           ],
         ];
+    if (state.sceneGame) { state.sceneGame.lastTauntPly = ply; state.sceneGame.lastTauntKind = stg >= 2 ? "taunt" : "boast"; }
     speak(pickFresh(stages[Math.min(stg - 1, 2)]), "smug");
   } else if (zone === "human_win" || zone === "human_lead") {
     const stages = low
@@ -742,6 +1171,7 @@ function banterOnAiMove(ev) {
             "好强！这盘小鲸快要举白旗投降啦…",
           ],
         ];
+    if (state.sceneGame && tier.lv >= 3) state.sceneGame.lastPraisePly = ply;
     speak(pickFresh(stages[Math.min(stg - 1, 2)]), "panic");
   }
 }
@@ -769,7 +1199,7 @@ function gameResultText() {
     }
     if (state.busy) {
       if (Date.now() < state.dizzyHoldUntil) return "小鲸被你甩晕了，缓神中…";
-      const base = state.mode === "ai" ? "小鲸思考中…" : "分析中…";
+      const base = state.analyzing ? "小鲸正在分析…" : state.mode === "ai" ? "小鲸思考中…" : "分析中…";
       return state.thinkingSeconds >= 2 ? `${base} (${state.thinkingSeconds}s)` : base;
     }
     if (state.mode === "ai") return state.current === state.human ? "轮到你落子" : "小鲸思考中…";
@@ -816,15 +1246,279 @@ function parsePoint(v) {
   return null;
 }
 
+const samePointLocal = (a, b) => Boolean(a && b && a.r === b.r && a.c === b.c);
+
+function freshGameTracker(epoch, enabled) {
+  return {
+    epoch,
+    learningEligible: enabled !== false,
+    hadUndo: false,
+    endedByResign: false,
+    abnormal: false,
+    settled: false,
+    assistAdvisedPly: null,
+    assistRoundPending: false,
+    bookExploreCount: 0,
+    pDelta: 0,
+    missedDelta: 0,
+    events: [],
+    tracking: createSustainedTracking(),
+    snapshots: [],
+  };
+}
+
+function memoryLearningActive() {
+  const tracker = state.gameTracker;
+  return Boolean(
+    state.memoryEnabled
+    && tracker
+    && tracker.learningEligible
+    && tracker.epoch === state.memoryEpoch
+    && state.mode === "ai"
+    && state.started
+    && !tracker.abnormal
+    && !tracker.settled
+  );
+}
+
+function invalidateCurrentGameMemory() {
+  matchScenes = new MatchScenes();
+  state.memoryEpoch += 1;
+  const tracker = state.gameTracker;
+  if (!tracker) return;
+  tracker.epoch = state.memoryEpoch;
+  tracker.learningEligible = false;
+  tracker.settled = true;
+  tracker.pDelta = 0;
+  tracker.missedDelta = 0;
+  tracker.events = [];
+  tracker.snapshots = [];
+  tracker.tracking = createSustainedTracking();
+  tracker.assistAdvisedPly = null;
+  tracker.assistRoundPending = false;
+}
+
+function markGameMemoryAbnormal() {
+  if (state.gameTracker) state.gameTracker.abnormal = true;
+}
+
+function rollbackGameMemory(newMovesLength) {
+  matchScenes.rewind(newMovesLength);
+  const tracker = state.gameTracker;
+  if (!tracker) return;
+  if (tracker.adoptedPly > newMovesLength) tracker.adoptedPly = null;
+  tracker.snapshots = truncateOpeningSnapshots(tracker.snapshots, newMovesLength);
+  const rolled = rollbackTrackerEvents(tracker.events, createSustainedTracking(), newMovesLength);
+  tracker.events = rolled.events;
+  tracker.pDelta = rolled.pDelta;
+  tracker.missedDelta = rolled.missedDelta;
+  tracker.tracking = rolled.tracking;
+  tracker.assistAdvisedPly = null;
+  tracker.assistRoundPending = false;
+}
+
+function recordTrackerEvent(kind, basePly, delta, missedDelta, trackingAfter, label = "") {
+  const tracker = state.gameTracker;
+  if (!tracker) return;
+  tracker.events = tracker.events.filter((event) => !(event && event.kind === kind && event.basePly === basePly));
+  const event = {
+    kind,
+    basePly,
+    delta: Number(delta) || 0,
+    missedDelta: Math.max(0, Number(missedDelta) || 0),
+    trackingAfter: { ...createSustainedTracking(), ...(trackingAfter || {}) },
+    label,
+  };
+  tracker.events.push(event);
+  let p = 0;
+  let m = 0;
+  for (const item of tracker.events) {
+    p += Number(item.delta) || 0;
+    m += Math.max(0, Number(item.missedDelta) || 0);
+  }
+  tracker.pDelta = p;
+  tracker.missedDelta = m;
+  tracker.tracking = { ...createSustainedTracking(), ...(trackingAfter || {}) };
+}
+
+function addOpeningSnapshot(ply, move, previousMoves, source, forced) {
+  const tracker = state.gameTracker;
+  if (forced || !tracker || !memoryLearningActive()) return;
+  if (!Number.isInteger(ply) || ply < 2 || ply > 10) return;
+  if (!move || !Number.isInteger(move.r) || !Number.isInteger(move.c)) return;
+  const key = canonicalOpeningKey(previousMoves, { r: move.r, c: move.c, player: move.player }, SIZE);
+  tracker.snapshots = tracker.snapshots.filter((snap) => snap && snap.ply !== ply && snap.ply < ply);
+  tracker.snapshots.push({ ply, key, source, forced: Boolean(forced) });
+  tracker.snapshots.sort((a, b) => a.ply - b.ply);
+}
+
+function isAiOpeningForced(ev, previousMoves, playedPoint, aiPlayer) {
+  if (previousMoves.length >= 10 || ev?.noAlternative || !ev?.allCandidatesChecked || ev.ranked.some(row => !row.score_complete)) return true;
+  if (ev.openingSource !== "book" && ev.ranked.length < 2) return true;
+  const humanPlayer = aiPlayer === 1 ? 2 : 1;
+  const ownWins = immediateFivePoints(previousMoves, aiPlayer, SIZE);
+  if (ownWins.some((p) => samePointLocal(p, playedPoint))) return true;
+  const oppWins = immediateFivePoints(previousMoves, humanPlayer, SIZE);
+  if (oppWins.some((p) => samePointLocal(p, playedPoint))) return true;
+  const top = ev?.ranked?.[0];
+  if (top && top.state === 1) return true;
+  return false;
+}
+
+function isMemoryChoiceProtected(ev, previousMoves, moverPlayer, requireComplete = true) {
+  if (!ev.allCandidatesChecked || !samePointLocal(ev.move, parsePoint(ev.ranked[0]?.move ?? ev.ranked[0])) ||
+      ev.ranked.some(row => row.score_complete !== true || ![-2,-1,0,1,2].includes(row.state))) return true;
+  return shouldProtectMemoryChoice({
+    move: ev?.move,
+    hasValidScore: ev?.hasValidScore === true,
+    noAlternative: ev?.noAlternative === true,
+    allCandidatesChecked: ev?.allCandidatesChecked === true,
+    ranked: ev?.ranked || [],
+    previousMoves,
+    moverPlayer,
+    requireComplete,
+    size: SIZE,
+  });
+}
+
+function rerankEvWithMemory(ev, previousMoves, moverPlayer) {
+  if (!ev?.move || !Array.isArray(ev.ranked) || ev.ranked.length < 2) return ev;
+  const entries = state.memory?.entries || {};
+  const candidates = [];
+  for (const item of ev.ranked) {
+    const pt = parsePoint(item?.move ?? item);
+    if (!pt) return ev;
+    candidates.push({
+      r: pt.r,
+      c: pt.c,
+      score: item?.score,
+      state: item?.state,
+    });
+  }
+  const biasForPoint = (pt) => {
+    const key = canonicalOpeningKey(previousMoves, { r: pt.r, c: pt.c, player: moverPlayer }, SIZE);
+    return openingEntryBias(entries[key], state.memory.lastGameId);
+  };
+  const result = rerankCandidatesByMemory({
+    candidates,
+    originalPoint: ev.move,
+    biasForPoint,
+    allCandidatesChecked: ev.allCandidatesChecked === true,
+    protectedChoice: false,
+  });
+  if (!result.changed || !result.move) return ev;
+  return {
+    ...ev,
+    move: { r: result.move.r, c: result.move.c },
+    coord: coordText(result.move),
+    memoryAdjusted: true,
+  };
+}
+
+async function exploreBookOpening(ev, gen, previousMoves, moverPlayer, ply) {
+  const tracker = state.gameTracker;
+  if (!tracker || !ev?.move || state.mode !== "ai") return ev;
+  const entries = state.memory?.entries || {};
+  const original = ev.move;
+  const originalKey = canonicalOpeningKey(previousMoves, { r: original.r, c: original.c, player: moverPlayer }, SIZE);
+  const originalBias = openingEntryBias(entries[originalKey], state.memory.lastGameId);
+  const originalTop = ev.ranked && ev.ranked.length === 1 ? ev.ranked[0] : null;
+  const originalScore = originalTop ? originalTop.score : NaN;
+  const originalState = originalTop ? originalTop.state : undefined;
+  if (!shouldAttemptBookExplore({
+    ply,
+    openingSource: ev.openingSource,
+    rankedCount: Array.isArray(ev.ranked) ? ev.ranked.length : 0,
+    bias: originalBias,
+  })) return ev;
+  if (tracker.bookExploreCount >= 2) return ev;
+  const probability = bookExploreProbability(originalBias);
+  if (!(Math.random() < probability)) return ev;
+  tracker.bookExploreCount += 1;
+  const epochAt = state.memoryEpoch;
+  const movesLengthAt = state.moves.length;
+  try {
+    const altRes = await call("analyze", {
+      player: moverPlayer,
+      forbiddenRootMove: [original.r, original.c],
+      tempScale: 1,
+    });
+    if (state.gameGen !== gen) return null;
+    if (!state.memoryEnabled || state.memoryEpoch !== epochAt || state.gameTracker !== tracker || !tracker.learningEligible) return ev;
+    if (state.moves.length !== movesLengthAt || state.winner !== null || state.current !== moverPlayer) return null;
+    const altEv = evalFromAnalyze(altRes, moverPlayer);
+    if (!altEv.move || isMemoryChoiceProtected(altEv, previousMoves, moverPlayer)) return ev;
+    if (samePointLocal(altEv.move, original)) return ev;
+    const altTop = altEv.ranked && altEv.ranked.length ? altEv.ranked[0] : null;
+    const altScore = altTop ? altTop.score : NaN;
+    const altState = altTop ? altTop.state : undefined;
+    const altKey = canonicalOpeningKey(previousMoves, { r: altEv.move.r, c: altEv.move.c, player: moverPlayer }, SIZE);
+    const altBias = openingEntryBias(entries[altKey], state.memory.lastGameId);
+    if (!canBookExploreCompare({
+      originalState,
+      alternativeState: altState,
+      originalScore,
+      alternativeScore: altScore,
+      originalBias,
+      alternativeBias: altBias,
+    })) return ev;
+    return {
+      ...ev,
+      move: { r: altEv.move.r, c: altEv.move.c },
+      coord: coordText(altEv.move),
+      memoryAdjusted: true,
+    };
+  } catch (_) {
+    return ev;
+  }
+}
+
+function settleGameMemory({ outcome, endedByResign = false }) {
+  const tracker = state.gameTracker;
+  if (!tracker || tracker.settled) return;
+  tracker.settled = true;
+  if (!state.memoryEnabled || !tracker.learningEligible || tracker.epoch !== state.memoryEpoch) return;
+  if (state.mode !== "ai" || !state.started) return;
+  if (tracker.abnormal) return;
+  if (endedByResign && state.moves.length < XIAOJING_RULES.shortResignThresholdPly) return;
+  const moves = state.moves.map(({ r, c, player }) => ({ r, c, player }));
+  const next = settleMemoryGame(state.memory, {
+    mode: state.mode,
+    valid: true,
+    outcome,
+    pDelta: tracker.pDelta,
+    missedDelta: tracker.missedDelta,
+    firstPly: tracker.tracking.firstStartPly,
+    lastPly: tracker.tracking.finalStartPly,
+    hadUndo: tracker.hadUndo,
+    endedByResign,
+    adoptedAssist: tracker.adoptedPly != null,
+    snapshots: tracker.snapshots.map((snap) => ({ ...snap })),
+    moves,
+  });
+  state.memory = next;
+  saveMemoryState(next).catch(() => {});
+}
+
 async function start() {
   try {
-    state.records = await call("read_records");
+    const [records, memory] = await Promise.all([
+      call("read_records"),
+      loadMemoryState().catch(() => createMemoryState()),
+    ]);
+    state.records = records;
+    state.memory = memory;
     await resetMatch(true);
+    state.petPlayClockAt = Date.now();
+    state.petMidnightDay = todayStr();
+    scheduleG09();
+    const launchKey = petEvents.noteLaunch();
+    const launchPlayed = launchKey ? scene(launchKey, "idle", { turnId: "launch" }) : false;
     const day = todayStr();
     if (state.affinity.lastGreetDay !== day) {
       state.affinity.lastGreetDay = day;
       addAffinity(1);
-      speak(getDailyGreeting(), "idle", 4600);
+      if (!launchPlayed) speak(getDailyGreeting(), "idle", 4600);
     }
   } catch (err) {
     state.error = String(err);
@@ -832,8 +1526,36 @@ async function start() {
   }
 }
 
+function petTick() {
+  const now = Date.now();
+  if (state.petPlayClockAt) {
+    if (state.started && state.page === "game" && state.winner === null && !document.hidden && !state.replay) {
+      const delta = now - state.petPlayClockAt;
+      if (delta > 0 && delta < 120000) {
+        if (petEvents.notePlayMs(delta)) {
+          sceneWithFallback("G05A", "G05", "idle", { turnId: `g05-${Math.floor(now / 60000)}` });
+        }
+      }
+    }
+    state.petPlayClockAt = now;
+  }
+  const day = todayStr();
+  if (state.started && state.mode === "ai" && state.winner === null && state.petMidnightDay && state.petMidnightDay !== day) {
+    state.petMidnightDay = day;
+    sceneWithFallback("G05B", "G05", "idle", { turnId: `g05-mid-${state.gameGen}` });
+  } else if (!state.started) {
+    state.petMidnightDay = day;
+  }
+}
+setInterval(petTick, 30000);
+
 async function resetMatch(silent = false, stayOnPage = false) {
+  matchScenes = new MatchScenes();
+  const cancelActiveSearch = (state.analyzeInFlight.get(state.gameGen) || 0) > 0;
   const gen = ++state.gameGen;
+  if (cancelActiveSearch) call("cancel_search").catch(() => {});
+  state.analysisSeq += 1;
+  state.analyzing = false;
   state.busy = false;
   state.thinkingSeconds = 0;
   state.needsEngineReset = true;
@@ -855,6 +1577,7 @@ async function resetMatch(silent = false, stayOnPage = false) {
   state.proactiveRolled = { undo: false, resign: false, draw: false };
   state.proactiveUsed = { undo: false, draw: false };
   state.pendingRequest = null;
+  state.gameTracker = freshGameTracker(state.memoryEpoch, state.memoryEnabled);
   state.banterZone = "neutral";
   state.banterStage = 0;
   state.lastBanterPly = -10;
@@ -872,28 +1595,39 @@ async function resetMatch(silent = false, stayOnPage = false) {
   state.humanWasWinning = false;
   state.preserveSpeechOnce = false;
   state.petMenuOpen = false;
+  state.sceneGame = freshSceneGame();
+  petEvents.resetGame(gen);
   clearPlayerIdleReminder();
   clearThinkMood();
   clearSpeech();
   setPetMood("idle");
+  clearPetG09Timers();
+  if (state.petPlayClockAt) {
+    petEvents.notePlayMs(Date.now() - state.petPlayClockAt);
+    state.petPlayClockAt = Date.now();
+  }
   if (!stayOnPage) state.page = "game";
   render();
+  if (!silent) scheduleG09();
 
-  call("reset", { humanPlayer: state.human })
-    .then(() => {
-      if (state.gameGen === gen) state.needsEngineReset = false;
-    })
-    .catch(() => {});
 }
 
 async function startMatch() {
   if (state.busy || state.started || state.winner !== null) return;
   if (state.needsEngineReset) {
+    const gen = state.gameGen;
+    state.busy = true;
+    render();
     await call("reset", { humanPlayer: state.human });
+    if (state.gameGen !== gen) return;
+    state.busy = false;
     state.needsEngineReset = false;
   }
   state.started = true;
   state.preStartClicks = 0;
+  if (!state.gameTracker || state.gameTracker.epoch !== state.memoryEpoch || state.gameTracker.settled) {
+    state.gameTracker = freshGameTracker(state.memoryEpoch, state.memoryEnabled);
+  }
   render();
   if (state.mode === "ai" && state.human === 2) {
     await triggerAiMove();
@@ -902,6 +1636,14 @@ async function startMatch() {
   if (state.mode === "ai") {
     const tier = getAffinityTier();
     const streak = getAiStreak();
+    const hist = petEvents.getHistory();
+    const prevEnd = hist.lastGameEnd;
+    if (prevEnd && prevEnd.mode === "ai" && Date.now() - prevEnd.at < 30000 && Math.abs(streak) < 3) {
+      const rematchKey = prevEnd.outcome === "human_loss" ? "G11A" : prevEnd.outcome === "human_win" ? "G11B" : null;
+      hist.lastGameEnd = null;
+      petEvents.saveHistory();
+      if (rematchKey && scene(rematchKey, "smug", { turnId: `g11-${state.gameGen}` })) return;
+    }
     if (streak <= -3) {
       const n = Math.abs(streak);
       speak(pickFresh(tier.lv <= 2
@@ -955,12 +1697,38 @@ function render() {
   renderPet();
 }
 
+let mainBoardChromeHeight = null;
+
+function syncBoardSize() {
+  let side = null;
+  if (state.page === "game") {
+    const stage = app.querySelector(".board-stage");
+    if (stage) {
+      const rect = stage.getBoundingClientRect();
+      const style = getComputedStyle(stage);
+      const contentWidth = rect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+      const contentHeight = rect.height - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+      if (contentWidth > 0 && contentHeight > 0) {
+        mainBoardChromeHeight = window.innerHeight - contentHeight;
+        side = Math.min(contentWidth, contentHeight);
+      }
+    }
+  }
+  if (side === null) {
+    const mainContentWidth = Math.min(window.innerWidth, 720) - 48;
+    const chromeHeight = mainBoardChromeHeight ?? 247;
+    side = Math.min(mainContentWidth, window.innerHeight - chromeHeight);
+  }
+  side = Math.max(0, Math.round(side * 100) / 100);
+  document.documentElement.style.setProperty("--game-board-size", `${side}px`);
+}
+
 function renderGame() {
   const stats = computeStats();
   const sideLabel = state.mode === "ai" ? `你执${playerName(state.human)}` : `${playerName(state.current)}方落子`;
   const modePill = state.mode === "ai" ? "人机对弈" : "人人对弈";
   const moveNum = state.winner !== null ? state.moves.length : state.moves.length + 1;
-  const canPlay = state.started && !state.busy && !state.pendingRequest && state.winner === null && (state.mode !== "ai" || state.current === state.human);
+  const canPlay = state.started && (!state.busy || state.analyzing) && !state.pendingRequest && state.winner === null && (state.mode !== "ai" || state.current === state.human);
 
   app.innerHTML = `
     <div class="shell">
@@ -1008,6 +1776,7 @@ function renderGame() {
     </div>
   `;
 
+  syncBoardSize();
   paintBoard(state.moves, state.suggestion, state.showNumbers);
   bindEvents();
 }
@@ -1072,6 +1841,7 @@ function renderRecords() {
           ` : `<div class="empty-hint">暂无对局记录，完成一局后会自动保存完整棋谱。</div>`}
         </div>
       </div>
+      ${state.settingsNotice ? `<div class="toast"><span>${escapeHtml(state.settingsNotice)}</span><button data-action="dismiss">×</button></div>` : ""}
     </div>
   `;
   bindEvents();
@@ -1220,6 +1990,27 @@ function renderSettings() {
         </div>
 
         <div class="card">
+          <div class="card-title">对弈记忆</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">允许小鲸记住我的棋风</div>
+              <div class="setting-desc">小鲸会在本机记住人机对弈中的表现，调整前 10 手的选择和认输时机。</div>
+            </div>
+            <div class="seg-group">
+              <button class="seg-opt ${state.memoryEnabled ? "active" : ""}" data-set-memory="1">开启</button>
+              <button class="seg-opt ${!state.memoryEnabled ? "active" : ""}" data-set-memory="0">关闭</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-name">清除对弈记忆</div>
+              <div class="setting-desc">保留好感度和历史棋谱。本局结束后不会重新写入记忆。</div>
+            </div>
+            <button class="btn-danger ${state.confirmAction === "clear-memory" ? "confirming" : ""}" data-action="clear-memory">${state.confirmAction === "clear-memory" ? "再次点击确认" : "清除对弈记忆"}</button>
+          </div>
+        </div>
+
+        <div class="card">
           <div class="card-title">数据管理</div>
           <div class="setting-row">
             <div class="setting-info">
@@ -1273,7 +2064,7 @@ function renderReplay() {
       </header>
 
       <section class="replay-workspace">
-        <div class="board-stage" style="flex:1;">
+        <div class="board-stage">
           <div class="board-box">
             <canvas id="board" class="readonly"></canvas>
           </div>
@@ -1318,6 +2109,7 @@ function renderReplay() {
     </div>
   `;
 
+  syncBoardSize();
   paintBoard(shown, rp.suggestion, true);
   bindEvents();
 }
@@ -1396,7 +2188,8 @@ function updatePetDom() {
     + (state.petPos.dock === "left" ? " docked-left" : "")
     + (isLeft ? " on-left" : "")
     + (isNearBottom ? " near-bottom" : "")
-    + (state.petMenuOpen ? " menu-open" : "");
+    + (state.petMenuOpen ? " menu-open" : "")
+    + (el.classList.contains("dragging") ? " dragging" : "");
   if (el.className !== nextClass) el.className = nextClass;
   el.style.left = `${state.petPos.x}px`;
   el.style.top = `${state.petPos.y}px`;
@@ -1404,6 +2197,7 @@ function updatePetDom() {
   const img = el.querySelector(".pet-img");
   if (img) {
     img.classList.toggle("side-sprite", isPeekSprite);
+    if (isPeekSprite) img.style.transform = "";
     if (img.dataset.sprite !== spriteFile) {
       img.dataset.sprite = spriteFile;
       img.src = spriteUrl(spriteFile);
@@ -1552,10 +2346,33 @@ function attachPetDrag(el) {
     e.preventDefault();
     e.stopPropagation();
     state.petMenuOpen = !state.petMenuOpen;
+    state.petLastActiveAt = Date.now();
+    const sg = state.sceneGame;
+    if (sg) {
+      sg.menuToggleCount = (sg.menuToggleCount || 0) + 1;
+      if (!state.petMenuOpen) {
+        if (sg.i01Pending && !sg.menuHadAnalyze) scene("I02", "idle", { turnId: `i02-${Date.now()}` });
+        sg.i01Pending = false;
+        if (sg.menuToggleCount >= 4) {
+          sg.menuToggleCount = 0;
+          scene("D08", "smug", { turnId: `d08-${Date.now()}` });
+        }
+      }
+    }
     updatePetDom();
     if (state.petMenuOpen && !state.busy && !state.replay?.busy) {
       const tier = getAffinityTier();
-      if (state.page === "game" && !state.started) {
+      let menuScenePlayed = false;
+      if (sg && state.page === "game" && state.started && state.mode === "ai" && sceneMemoryAllowed() && !sg.i01Shown && Math.random() < (petIsSustainedLosing() ? 0.5 : 0.08)) {
+        if (scene("I01", "idle", { turnId: `i01-${Date.now()}` })) {
+          sg.i01Shown = true;
+          sg.i01Pending = true;
+          menuScenePlayed = true;
+        }
+      }
+      if (menuScenePlayed) {
+        // I01 已替换面板打开的普通问候，不叠播。
+      } else if (state.page === "game" && !state.started) {
         speak(pickFresh(tier.lv <= 2
           ? [
               "还没开局呢就急着开外挂呀？先点下面「开始」再说啦～",
@@ -1667,12 +2484,16 @@ function attachPetDrag(el) {
     if (img) {
       if (img.classList.contains("side-sprite")) {
         img.classList.remove("side-sprite");
-        img.src = spriteUrl(pickSpriteFile(false));
+        const spriteFile = pickSpriteFile(false);
+        img.dataset.sprite = spriteFile;
+        img.src = spriteUrl(spriteFile);
+        img.style.transform = "";
       }
       // Show dizzy sprite immediately when intentionally shaken back and forth >= 3 times
       if (shakeCount >= 3 && !dizzyTriggered) {
         dizzyTriggered = true;
         state.petMood = "dizzy";
+        img.dataset.sprite = "whale_dizzy.png";
         img.src = spriteUrl("whale_dizzy.png");
       }
     }
@@ -1725,6 +2546,30 @@ function attachPetDrag(el) {
         return;
       }
       // Left-click = poke Xiaojing!
+      const nowPoke = Date.now();
+      const idleFor = nowPoke - (state.petLastActiveAt || nowPoke);
+      state.petLastActiveAt = nowPoke;
+      const sgPoke = state.sceneGame;
+      let pokeScenePlayed = false;
+      if (sgPoke) {
+        if (state.petPos.dock !== "none" && !state.petMenuOpen && scene("F06", "idle", { turnId: `f06-${nowPoke}` })) {
+          pokeScenePlayed = true;
+        } else if ((state.petMood === "dizzy" || nowPoke < state.dizzyHoldUntil) && scene("F03A", "dizzy", { turnId: `f03a-${nowPoke}` })) {
+          pokeScenePlayed = true;
+        } else if (sgPoke.lossAt && nowPoke - sgPoke.lossAt < 60000 && !sgPoke.lossPokeDone && scene("F01", "idle", { turnId: `f01-${nowPoke}` })) {
+          sgPoke.lossPokeDone = true;
+          pokeScenePlayed = true;
+        } else if (idleFor >= 120000 && scene("G04A", "idle", { turnId: `g04a-${nowPoke}` })) {
+          pokeScenePlayed = true;
+        } else if (state.petVoiceReenabledAt && nowPoke - state.petVoiceReenabledAt < 600000 && !sgPoke.g17cDone && scene("G17C", "idle", { turnId: `g17c-${nowPoke}` })) {
+          sgPoke.g17cDone = true;
+          pokeScenePlayed = true;
+        }
+      }
+      if (pokeScenePlayed) {
+        triggerPetBounce();
+        return;
+      }
       pokeCount += 1;
       const tier = getAffinityTier();
       if (pokeCount >= 4) {
@@ -1783,6 +2628,7 @@ function attachPetDrag(el) {
     }
     savePetPos();
     updatePetDom();
+    const sgDrag = state.sceneGame;
     if (shakeCount >= 3) {
       addAffinity(-1);
       if (state.busy || state.replay?.busy) {
@@ -1795,14 +2641,66 @@ function attachPetDrag(el) {
           "好晕好晕…等、等我缓三秒再落子…",
         ]), "dizzy", 3000);
       } else {
-        speak(pickFresh([
-          "呜哇别猛晃我啦！小鲸要转晕了！",
-          "停停停！天旋地转的，棋盘都在晃啦！",
-          "晕乎乎的…你再晃小鲸就要吐泡泡了！",
-          "唔呃…世界在转圈圈…放小鲸下来啦！",
-          "救命！眼前全是蚊香圈，小鲸算不动棋啦！",
-          "你这坏家伙…把小鲸当摇摇乐玩吗呜呜…",
-        ]), "dizzy", 4200);
+        const nowShake = Date.now();
+        let shakeScenePlayed = false;
+        const recentEnd = petEvents.getHistory().lastGameEnd;
+        if (sgDrag) {
+          if (recentEnd && recentEnd.mode === "ai" && nowShake - recentEnd.at < 60000 && (recentEnd.outcome === "human_loss" || recentEnd.outcome === "human_win")) {
+            const key = recentEnd.outcome === "human_loss" ? "F02A" : "F02B";
+            if (scene(key, "dizzy", { turnId: `f02-${nowShake}` })) {
+              recentEnd.at = 0;
+              petEvents.saveHistory();
+              shakeScenePlayed = true;
+            }
+          } else if (sgDrag.lastDizzyAt && nowShake - sgDrag.lastDizzyAt < 20000 && scene("F03B", "dizzy", { turnId: `f03b-${nowShake}` })) {
+            shakeScenePlayed = true;
+          }
+          sgDrag.lastDizzyAt = nowShake;
+          state.petDizzyRecoveredAt = nowShake + 4200;
+        }
+        if (!shakeScenePlayed) {
+          speak(pickFresh([
+            "呜哇别猛晃我啦！小鲸要转晕了！",
+            "停停停！天旋地转的，棋盘都在晃啦！",
+            "晕乎乎的…你再晃小鲸就要吐泡泡了！",
+            "唔呃…世界在转圈圈…放小鲸下来啦！",
+            "救命！眼前全是蚊香圈，小鲸算不动棋啦！",
+            "你这坏家伙…把小鲸当摇摇乐玩吗呜呜…",
+          ]), "dizzy", 4200);
+        }
+      }
+    } else if (sgDrag && state.page === "game") {
+      const nowDrag = Date.now();
+      const rect = el.getBoundingClientRect();
+      let dragScenePlayed = false;
+      // F04：遮住棋盘中央区域的实际棋子
+      const coveredCenter = state.moves.some((m) => Math.abs(m.r - 7) <= 1 && Math.abs(m.c - 7) <= 1 && petRectCoversPoint(rect, m));
+      if (coveredCenter && scene("F04", "idle", { turnId: `f04-${nowDrag}` })) {
+        dragScenePlayed = true;
+      }
+      // F07：终局后被拖到实际五连线上
+      if (!dragScenePlayed && state.winner !== null && state.mode === "ai" && state.started && sgDrag && !state.gameTracker?.endedByResign) {
+        const five = petFindFive(state.winner);
+        if (five && five.some((pt) => petRectCoversPoint(rect, pt))) {
+          const key = state.winner === state.human ? "F07A" : "F07B";
+          if (scene(key, "smug", { turnId: `f07-${nowDrag}` })) dragScenePlayed = true;
+        }
+      }
+      // F05：短时间反复跨屏/塞角落
+      if (!dragScenePlayed) {
+        const evs = (state.petDragEvents || []).filter((x) => nowDrag - x.at < 60000);
+        const dockKey = state.petPos.dock !== "none" ? state.petPos.dock : (state.petPos.x < window.innerWidth / 3 ? "l" : state.petPos.x > (window.innerWidth * 2) / 3 ? "r" : "c");
+        evs.push({ at: nowDrag, dockKey });
+        state.petDragEvents = evs;
+        const flips = evs.filter((x, i) => i > 0 && x.dockKey !== evs[i - 1].dockKey && x.dockKey !== "c").length;
+        if (evs.length >= 3 && flips >= 2 && scene("F05", "panic", { turnId: `f05-${nowDrag}` })) {
+          dragScenePlayed = true;
+          state.petDragEvents = [];
+        }
+      }
+      // F08A：普通拖放落到屏幕边缘（低频）
+      if (!dragScenePlayed && (state.petPos.dock === "left" || state.petPos.dock === "right")) {
+        scene("F08A", "idle", { turnId: `f08a-${nowDrag}` });
       }
     }
     triggerPetBounce();
@@ -1819,10 +2717,12 @@ function bindEvents() {
   });
   app.querySelectorAll("[data-step]").forEach((el) => {
     el.addEventListener("click", () => {
+      clearSpeech();
       state.replay.step = Number(el.dataset.step);
       state.replay.suggestion = null;
       state.replay.evalInfo = null;
       render();
+      petReplayStepScene(state.replay);
     });
   });
 
@@ -1832,6 +2732,7 @@ function bindEvents() {
       state.mode = el.dataset.setMode;
       savePrefs();
       await resetMatch(true, true);
+      if (petChurn("mode")) scene("G10", "think");
     });
   });
   app.querySelectorAll("[data-set-human]").forEach((el) => {
@@ -1841,6 +2742,7 @@ function bindEvents() {
       state.human = h;
       savePrefs();
       await resetMatch(true, true);
+      if (petChurn("side")) scene("G10", "think");
     });
   });
   app.querySelectorAll("[data-set-dark]").forEach((el) => {
@@ -1877,45 +2779,138 @@ function bindEvents() {
     });
   });
   app.querySelectorAll("[data-set-coords]").forEach((el) => {
-    el.addEventListener("click", () => { state.showCoords = el.dataset.setCoords === "1"; savePrefs(); render(); });
+    el.addEventListener("click", () => {
+      const next = el.dataset.setCoords === "1";
+      if (state.showCoords === next) return;
+      state.showCoords = next; savePrefs(); render();
+      queueG19("G19C" + (next ? "On" : "Off"));
+    });
   });
   app.querySelectorAll("[data-set-nums]").forEach((el) => {
-    el.addEventListener("click", () => { state.showNumbers = el.dataset.setNums === "1"; savePrefs(); render(); });
+    el.addEventListener("click", () => {
+      const next = el.dataset.setNums === "1";
+      if (state.showNumbers === next) return;
+      state.showNumbers = next; savePrefs(); render();
+      queueG19("G19B" + (next ? "On" : "Off"));
+    });
   });
   app.querySelectorAll("[data-set-sound]").forEach((el) => {
     el.addEventListener("click", () => {
-      state.soundEnabled = el.dataset.setSound === "1";
+      const next = el.dataset.setSound === "1";
+      if (state.soundEnabled === next) return;
+      state.soundEnabled = next;
       savePrefs();
       if (state.soundEnabled) playStoneSound(false);
       render();
+      queueG19("G19A" + (next ? "On" : "Off"));
     });
   });
   app.querySelectorAll("[data-set-pet]").forEach((el) => {
-    el.addEventListener("click", () => { state.showPet = el.dataset.setPet === "1"; savePrefs(); render(); });
+    el.addEventListener("click", () => {
+      const next = el.dataset.setPet === "1";
+      const was = state.showPet;
+      state.showPet = next; savePrefs(); render();
+      if (next && !was) {
+        state.petVoiceReenabledAt = Date.now();
+        scene("G17A", "idle", { turnId: `g17-${Date.now()}` });
+      }
+    });
   });
   app.querySelectorAll("[data-set-banter]").forEach((el) => {
-    el.addEventListener("click", () => { state.petBanter = el.dataset.setBanter === "1"; savePrefs(); render(); });
+    el.addEventListener("click", () => {
+      const next = el.dataset.setBanter === "1";
+      const was = state.petBanter;
+      state.petBanter = next; savePrefs(); render();
+      if (next && !was) {
+        state.petVoiceReenabledAt = Date.now();
+        scene("G17B", "idle", { turnId: `g17-${Date.now()}` });
+      } else if (!next) {
+        clearSpeech();
+      }
+    });
   });
   app.querySelectorAll("[data-set-proactive]").forEach((el) => {
     el.addEventListener("click", () => { state.petProactive = el.dataset.setProactive === "1"; savePrefs(); render(); });
   });
+  app.querySelectorAll("[data-set-memory]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const next = el.dataset.setMemory === "1";
+      if (state.memoryEnabled === next) return;
+      state.memoryEnabled = next;
+      savePrefs();
+      invalidateCurrentGameMemory();
+      state.settingsNotice = next
+        ? "已开启对弈记忆，下一局开始重新学习"
+        : "已关闭对弈记忆，已停止学习与换招";
+      if (!next) clearSpeech();
+      render();
+      scene(petEvents.noteMemoryToggle(next), "idle", { turnId: `g16-${Date.now()}` });
+    });
+  });
 
   const slider = document.querySelector("#move-slider");
   slider?.addEventListener("input", () => {
-    state.replay.step = Number(slider.value);
-    state.replay.suggestion = null;
-    state.replay.evalInfo = null;
-    paintBoard(state.replay.record.moves.slice(0, state.replay.step), null, true);
+    const rp = state.replay;
+    if (!rp) return;
+    const nowPerf = performance.now();
+    if (!rp.g15LastInputAt || nowPerf - rp.g15LastInputAt > 500) {
+      rp.g15DragStartAt = nowPerf;
+      rp.g15DragMoves = 0;
+    }
+    rp.g15LastInputAt = nowPerf;
+    rp.g15DragMoves = (rp.g15DragMoves || 0) + 1;
+    rp.g15Dragging = true;
+    clearSpeech();
+    rp.step = Number(slider.value);
+    if (rp.step < rp.record.totalMoves) rp.leftFinal = true;
+    rp.suggestion = null;
+    rp.evalInfo = null;
+    paintBoard(rp.record.moves.slice(0, rp.step), null, true);
     const mc = document.querySelector(".move-count");
-    if (mc) mc.textContent = `${state.replay.step} / ${state.replay.record.totalMoves} 手`;
+    if (mc) mc.textContent = `${rp.step} / ${rp.record.totalMoves} 手`;
   });
-  slider?.addEventListener("change", render);
+  slider?.addEventListener("change", () => {
+    const rp = state.replay;
+    if (rp && rp.g15Dragging) {
+      const quick = rp.g15DragMoves >= 3 && performance.now() - (rp.g15DragStartAt || 0) <= 1200;
+      rp.g15Dragging = false;
+      if (quick) scene("G15B", "idle", { turnId: `g15b-${rp.record.id}-${Date.now()}` });
+    }
+    render();
+    petReplayStepScene(state.replay);
+  });
   boardEl()?.addEventListener("click", handleBoardClick);
 }
 
+function gameActionFailed(err, gen) {
+  if (state.gameGen !== gen) return;
+  state.busy = false;
+  state.analyzing = false;
+  state.preserveSpeechOnce = false;
+  clearThinkMood();
+  clearSpeech();
+  setPetMood("idle");
+  markGameMemoryAbnormal();
+  state.error = String(err);
+  render();
+}
+
 async function handleAction(action) {
+  const gen = state.gameGen;
   try {
-    if (action === "records") { state.page = "records"; state.replay = null; state.petMenuOpen = false; state.confirmAction = null; render(); return; }
+    if (action === "records") {
+      const firstRecords = state.page !== "records" && petEvents.recordPageOpened();
+      if (state.replay?.busy) clearThinkMood();
+      clearSpeech();
+      state.settingsNotice = "";
+      state.page = "records";
+      state.replay = null;
+      state.petMenuOpen = false;
+      state.confirmAction = null;
+      render();
+      if (firstRecords) scene("G12A", "idle");
+      return;
+    }
     if (action === "settings") { state.page = "settings"; state.petMenuOpen = false; state.confirmAction = null; state.settingsNotice = ""; render(); return; }
     if (action === "back") { state.page = "game"; state.confirmAction = null; state.settingsNotice = ""; render(); return; }
     if (action === "dismiss") { state.error = null; state.settingsNotice = ""; if (state.replay) state.replay.error = null; render(); return; }
@@ -1924,6 +2919,24 @@ async function handleAction(action) {
       localStorage.removeItem("qifeng-pet-pos-v2");
       state.settingsNotice = "小鲸已归位到窗口右侧边缘";
       render();
+      scene("F08B", "idle", { turnId: `f08-${Date.now()}` });
+      return;
+    }
+    if (action === "clear-memory") {
+      if (state.confirmAction !== "clear-memory") {
+        state.confirmAction = "clear-memory";
+        render();
+        return;
+      }
+      state.confirmAction = null;
+      clearForm();
+      state.memory = createMemoryState();
+      invalidateCurrentGameMemory();
+      petEvents.resetMemoryHistory();
+      await clearPersistedMemory();
+      state.settingsNotice = "已清除对弈记忆（好感度与历史棋谱保持不变）";
+      render();
+      scene("G16C", "idle", { turnId: `g16c-${Date.now()}` });
       return;
     }
     if (action === "clear-records") {
@@ -1935,8 +2948,10 @@ async function handleAction(action) {
       state.confirmAction = null;
       state.records = [];
       await call("write_records", { records: [] });
+      petEvents.clearRecordsHistory();
       state.settingsNotice = "已清空全部历史棋谱与战绩";
       render();
+      scene("G18A", "idle", { turnId: `g18-${Date.now()}` });
       return;
     }
     if (action === "reset-affinity") {
@@ -1957,6 +2972,7 @@ async function handleAction(action) {
       localStorage.setItem("qifeng-affinity-v2", JSON.stringify(state.affinity));
       state.settingsNotice = "小鲸好感度已重置为 Lv.1（12 分）";
       render();
+      scene("G18B", "idle", { turnId: `g18-${Date.now()}` });
       return;
     }
     if (action === "reset-all") {
@@ -1981,6 +2997,7 @@ async function handleAction(action) {
       state.showPet = true;
       state.petBanter = true;
       state.petProactive = true;
+      state.memoryEnabled = true;
       state.petPos = { x: null, y: null, dock: "right" };
       state.affinity = {
         points: XIAOJING_RULES.initialAffinity,
@@ -1990,18 +3007,26 @@ async function handleAction(action) {
         dailyGainDay: "",
         dailyGain: 0,
       };
+      clearForm();
+      state.memory = createMemoryState();
+      invalidateCurrentGameMemory();
+      petEvents.resetMemoryHistory();
+      petEvents.clearRecordsHistory();
+      await clearPersistedMemory();
       await resetMatch(true, true);
       state.settingsNotice = "已清除全部本地数据并恢复默认设置";
       render();
+      scene("G18A", "idle", { turnId: `g18-${Date.now()}` });
       return;
     }
     if (action === "start") { await startMatch(); return; }
-    if (action === "new") { await resetMatch(false); return; }
+    if (action === "new") { await resetMatch(false); if (petChurn("new")) scene("G10", "think"); return; }
     if (action === "toggle-side") {
       if (state.mode !== "ai" || state.busy) return;
       state.human = state.human === 1 ? 2 : 1;
       savePrefs();
       await resetMatch(false);
+      if (petChurn("side")) scene("G10", "think");
       speak(pickFresh(state.human === 2
         ? [
             "哦？让我执黑先手呀，那小鲸就不客气先占天元咯！",
@@ -2020,6 +3045,7 @@ async function handleAction(action) {
       state.mode = state.mode === "ai" ? "local" : "ai";
       savePrefs();
       await resetMatch(false);
+      if (petChurn("mode")) scene("G10", "think");
       speak(pickFresh(state.mode === "local"
         ? [
             "要跟朋友双人对战啦？小鲸搬好小板凳当裁判去咯～",
@@ -2036,15 +3062,12 @@ async function handleAction(action) {
     if (action === "undo") { await undoMove(); return; }
     if (action === "resign") { await handleResign(); return; }
     if (action === "draw") { await handleDrawOffer(); return; }
-    if (action === "first") { state.replay.step = 0; state.replay.suggestion = null; state.replay.evalInfo = null; render(); return; }
-    if (action === "prev") { state.replay.step = Math.max(0, state.replay.step - 1); state.replay.suggestion = null; state.replay.evalInfo = null; render(); return; }
-    if (action === "next") { state.replay.step = Math.min(state.replay.record.totalMoves, state.replay.step + 1); state.replay.suggestion = null; state.replay.evalInfo = null; render(); return; }
-    if (action === "last") { state.replay.step = state.replay.record.totalMoves; state.replay.suggestion = null; state.replay.evalInfo = null; render(); return; }
+    if (action === "first") { clearSpeech(); state.replay.step = 0; state.replay.suggestion = null; state.replay.evalInfo = null; render(); petReplayStepScene(state.replay); return; }
+    if (action === "prev") { clearSpeech(); state.replay.step = Math.max(0, state.replay.step - 1); state.replay.suggestion = null; state.replay.evalInfo = null; render(); petReplayStepScene(state.replay); return; }
+    if (action === "next") { clearSpeech(); state.replay.step = Math.min(state.replay.record.totalMoves, state.replay.step + 1); state.replay.suggestion = null; state.replay.evalInfo = null; render(); petReplayStepScene(state.replay); return; }
+    if (action === "last") { clearSpeech(); state.replay.step = state.replay.record.totalMoves; state.replay.suggestion = null; state.replay.evalInfo = null; render(); petReplayStepScene(state.replay); return; }
   } catch (err) {
-    state.busy = false;
-    setPetMood("idle");
-    state.error = String(err);
-    render();
+    gameActionFailed(err, gen);
   }
 }
 
@@ -2215,12 +3238,24 @@ async function commitAiMove(ev, meta = {}) {
     render();
     return;
   }
-  const moved = await call("move_stone", { r: ev.move.r, c: ev.move.c, player: state.current });
+  const previousMoves = state.moves.map(({ r, c, player }) => ({ r, c, player }));
+  const mover = state.current;
+  const playedPoint = { r: ev.move.r, c: ev.move.c };
+  const gen = state.gameGen;
+  const moved = await call("move_stone", { r: ev.move.r, c: ev.move.c, player: mover });
+  if (state.gameGen !== gen) return;
   playStoneSound(true);
   state.moves = parseMoves(moved.moves);
   state.current = state.moves.length % 2 === 0 ? 1 : 2;
   state.winner = moved.winner ?? null;
   state.suggestion = null;
+  addOpeningSnapshot(
+    state.moves.length,
+    { r: ev.move.r, c: ev.move.c, player: mover },
+    previousMoves,
+    ev.openingSource || "searched",
+    isAiOpeningForced(ev, previousMoves, playedPoint, mover)
+  );
   state.prevAiTurn = {
     move: ev.move,
     aiAdvantage: ev.aiAdvantage,
@@ -2230,26 +3265,40 @@ async function commitAiMove(ev, meta = {}) {
 
   if (state.winner !== null) {
     clearPlayerIdleReminder();
+    clearSpeech();
     await archiveGame();
+    if (state.gameGen !== gen) return;
+    settleGameMemory({
+      outcome: state.winner === state.human ? "human_win" : state.winner === 0 ? "draw" : "human_loss",
+      endedByResign: false,
+    });
+    const sgEnd = state.sceneGame;
+    if (sgEnd) {
+      if (state.winner === state.human) sgEnd.lossAt = Date.now();
+      else if (state.winner !== 0) sgEnd.aiWon = true;
+    }
+    const endScenePlayed = runEndScenes(false);
     const reward = (state.winner === state.human || state.moves.length >= XIAOJING_RULES.longGameAffinityPly) ? 4 : 2;
     settleEndReward(reward);
     const tier = getAffinityTier();
     const isBlitz = state.moves.length <= 12;
-    if (state.winner === state.human) {
+    if (endScenePlayed) {
+      // 正式特殊赛后句已播
+    } else if (state.winner === state.human) {
       if (state.aiWasWinning) {
-        speak(pickFresh([
+        speakResult(pickFresh([
           "呜哇！！刚才明明是我大优的，怎么被你硬生生翻盘了啦！太离谱了！",
           "惊天大逆转？！小鲸煮熟的鸭子怎么飞啦！下局一定稳住！",
           "好惨烈的被翻盘…你这后手反击也太致命了吧！",
         ]), "panic", 5200);
       } else if (isBlitz) {
-        speak(pickFresh([
+        speakResult(pickFresh([
           "诶？！十几手就被你秒了？！刚才小鲸是不是还没睡醒啊…",
           "闪电战翻车啦！才下这么几步就输了，不算不算快重来！",
           "呜哇好快的速杀！小鲸还没热完身呢就被你带走了！",
         ]), "panic", 5200);
       } else {
-        speak(pickFresh(tier.lv <= 2
+        speakResult(pickFresh(tier.lv <= 2
           ? [
               "唔哇！！怎么可能输给你啊！下盘一定赢回来！",
               "可恶…居然被你偷到一胜！不算不算，再来一局！",
@@ -2264,26 +3313,26 @@ async function commitAiMove(ev, meta = {}) {
             ]), "panic", 5000);
       }
     } else if (state.usedAssistInPvE) {
-      speak(pickFresh([
+      speakResult(pickFresh([
         "都说了别全信对手的啦，左右互搏总得赢一边嘛～哈哈！",
         "开着小鲸的挂还能输给小鲸，某种意义上也是小鲸大获全胜呢～",
         "哼哼，抄小鲸作业也打不过本尊吧！下次靠自己试试呀～",
         "左右互搏结束！结论：还是原装正版小鲸更强一点点～",
       ]), "smug", 5200);
     } else if (state.humanWasWinning) {
-      speak(pickFresh([
+      speakResult(pickFresh([
         "耶！！绝地大翻盘！刚才差点以为要输了，还好小鲸撑住了～",
         "哈哈哈哈反杀成功！不到最后一手绝不放弃，这才是棋逢小鲸！",
         "惊险大逆转拿下！刚才手心都出汗啦，太刺激了！",
       ]), "smug", 5200);
     } else if (isBlitz) {
-      speak(pickFresh([
+      speakResult(pickFresh([
         "十几手就收工啦～热身还没开始呢，快开下一局！",
         "闪电速胜！你今天开局走得太奔放啦，再来一盘认真防哦～",
         "哇这么快就五连啦！快点新局，我还没下过瘾呢！",
       ]), "smug", 5000);
     } else {
-      speak(pickFresh(tier.lv <= 2
+      speakResult(pickFresh(tier.lv <= 2
         ? [
             "五子连珠，杂鱼~乖乖认输吧！还敢再来一局吗？",
             "轻松拿下！回去多复盘几遍再找小鲸吧～",
@@ -2299,6 +3348,11 @@ async function commitAiMove(ev, meta = {}) {
     }
   } else {
     if (state.petMood === "think") setPetMood("idle");
+    if (meta.roundInfo) processAiRoundScenes(meta.roundInfo);
+    if (state.mode === "ai") {
+      const key = matchScenes.afterAI(state.moves, state.human, state.records, ev, meta.thinkDurationMs || 0, memoryLearningActive());
+      if (key && scene(key, matchMood(key))) matchScenes.mark(key, state.moves.length);
+    }
     const tier = getAffinityTier();
     const thinkMs = meta.thinkDurationMs || 0;
     const prevZone = state.banterZone;
@@ -2374,30 +3428,58 @@ async function commitAiMove(ev, meta = {}) {
   }
   state.busy = false;
   render();
+  if (state.winner !== null) scheduleG09();
   schedulePlayerIdleReminder();
 }
 
 async function respondProactiveRequest(accepted) {
+  const gen = state.gameGen;
+  const request = state.pendingRequest;
+  const moves = state.moves;
+  try {
+    await applyProactiveResponse(accepted, gen);
+  } catch (err) {
+    if (gen === state.gameGen && state.moves === moves && state.winner === null) state.pendingRequest = request;
+    gameActionFailed(err, gen);
+  }
+}
+
+async function applyProactiveResponse(accepted, gen) {
   const req = state.pendingRequest;
   if (!req || state.busy) return;
   const tier = getAffinityTier();
+  const sgR = state.sceneGame;
   state.pendingRequest = null;
+  clearSpeech();
 
   if (req.type === "resign") {
     if (accepted) {
       state.winner = state.human;
       state.suggestion = null;
+      if (state.gameTracker) state.gameTracker.endedByResign = true;
       clearPlayerIdleReminder();
+      clearSpeech();
       await archiveGame();
+      if (state.gameGen !== gen) return;
+      settleGameMemory({ outcome: "human_win", endedByResign: true });
       settleEndReward(4);
-      speak(pickProactiveResignAcceptedLine(tier), "panic", 5200);
+      const playedEnd = runEndScenes(true);
+      if (sgR) sgR.lossAt = Date.now();
+      if (!playedEnd) speakResult(pickProactiveResignAcceptedLine(tier), "panic", 5200);
       render();
       return;
+    }
+    if (sgR) {
+      sgR.aiResignRejected = true;
+      sgR.aiResignRejectPly = state.moves.length;
+      sgR.rejectedTypes = Array.from(new Set([...(sgR.rejectedTypes || []), "resign"]));
     }
     state.busy = true;
     render();
     speak(pickProactiveResignRejectedLine(tier), "panic", 4400);
     await commitAiMove(req.ev);
+    if (state.gameGen !== gen) return;
+    petMaybeE10();
     return;
   }
 
@@ -2405,32 +3487,45 @@ async function respondProactiveRequest(accepted) {
     if (accepted) {
       state.winner = 0;
       state.suggestion = null;
+      clearSpeech();
       await archiveGame();
+      if (state.gameGen !== gen) return;
+      settleGameMemory({ outcome: "draw", endedByResign: false });
       settleEndReward(1);
-      speak(pickProactiveDrawAcceptedLine(tier), "idle", 4800);
+      runEndScenes(false);
+      speakResult(pickProactiveDrawAcceptedLine(tier), "idle", 4800);
       render();
       return;
+    }
+    if (sgR) {
+      sgR.humanRejectedAiDraw = true;
+      sgR.rejectedTypes = Array.from(new Set([...(sgR.rejectedTypes || []), "draw"]));
     }
     state.busy = true;
     render();
     speak(pickProactiveDrawRejectedLine(tier), "smug", 4200);
     await commitAiMove(req.ev);
+    if (state.gameGen !== gen) return;
+    petMaybeE10();
     return;
   }
 
   if (req.type === "undo") {
     if (!accepted) {
+      if (sgR) sgR.rejectedTypes = Array.from(new Set([...(sgR.rejectedTypes || []), "undo"]));
       state.busy = true;
       render();
       speak(pickProactiveUndoRejectedLine(tier), "panic", 4200);
       await commitAiMove(req.ev);
+      if (state.gameGen !== gen) return;
+      petMaybeE10();
       return;
     }
 
     const snapshotMoves = state.moves.map(({ r, c, player }) => ({ r, c, player }));
+    const memoryBeforeUndo = state.gameTracker && { ...state.gameTracker };
     const prevAi = state.prevAiTurn;
     const aiPlayer = state.human === 1 ? 2 : 1;
-    const gen = state.gameGen;
     state.busy = true;
     scheduleThinkMood();
     render();
@@ -2444,6 +3539,8 @@ async function respondProactiveRequest(accepted) {
       state.moves = parseMoves(undone.moves);
       state.current = state.moves.length % 2 === 0 ? 1 : 2;
       state.winner = undone.winner ?? null;
+      if (state.gameTracker) state.gameTracker.hadUndo = true;
+      rollbackGameMemory(state.moves.length);
 
       const res = await call("analyze", {
         player: aiPlayer,
@@ -2461,16 +3558,33 @@ async function respondProactiveRequest(accepted) {
       state.aiFlatStreak = 0;
       addAffinity(2);
       await commitAiMove(retryEv);
-      speak(pickProactiveUndoAcceptedLine(tier), tier.lv >= 4 ? "idle" : "smug", 4800);
+      if (state.gameGen !== gen) return;
+      const sgUndo = state.sceneGame;
+      if (sgUndo) {
+        sgUndo.aiUndoAccepted = true;
+        sgUndo.aiUndid = true;
+      }
+      const e04Played = sgUndo && sgUndo.humanUndid && sgUndo.aiUndid && !sgUndo.e04Played
+        ? scene("E04", "smug", { turnId: `e04-${state.moves.length}` })
+        : false;
+      if (e04Played && sgUndo) sgUndo.e04Played = true;
+      if (!e04Played) speak(pickProactiveUndoAcceptedLine(tier), tier.lv >= 4 ? "idle" : "smug", 4800);
       triggerPetBounce();
     } catch (_) {
+      if (state.gameGen !== gen) return;
       try {
         await call("reset", { humanPlayer: state.human });
+        if (state.gameGen !== gen) return;
         if (snapshotMoves.length) await call("rebuild", { moves: snapshotMoves });
+        if (state.gameGen !== gen) return;
+        if (memoryBeforeUndo?.epoch === state.memoryEpoch) state.gameTracker = memoryBeforeUndo;
         state.moves = snapshotMoves;
         state.current = state.moves.length % 2 === 0 ? 1 : 2;
         state.winner = null;
-      } catch (__) {}
+      } catch (restoreError) {
+        if (state.gameGen !== gen) return;
+        throw restoreError;
+      }
       speak("唔…算了一圈好像没有更好的替代走法，那还是按原计划下吧！", "panic", 4400);
       await commitAiMove(req.ev);
     }
@@ -2485,6 +3599,7 @@ async function triggerAiMove() {
     return;
   }
   const gen = state.gameGen;
+  state.analyzing = false;
   state.busy = true;
   state.thinkStartedAt = Date.now();
   state.thinkHarassedPoke = false;
@@ -2506,6 +3621,48 @@ async function triggerAiMove() {
   clearThinkMood();
   const ev = evalFromAnalyze(res, state.current);
   state.lastEval = ev;
+  let aiRoundInfo = null;
+
+  if (state.mode === "ai" && state.gameTracker) {
+    const tracker = state.gameTracker;
+    const assistExcluded = Boolean(tracker.assistRoundPending);
+    tracker.assistRoundPending = false;
+    if (assistExcluded) {
+      // A hint interrupts a run of independent observations.
+      const tracking = { ...createSustainedTracking(), firstStartPly: tracker.tracking.firstStartPly };
+      recordTrackerEvent("ai", state.moves.length, 0, 0, tracking, "assist_excluded");
+      aiRoundInfo = { ev, assistExcluded: true, round: { tracking, eventType: "assist_excluded" } };
+    } else {
+      const round = evaluateSustainedLossRound(
+        tracker.tracking,
+        {
+          allCandidatesChecked: ev.allCandidatesChecked && ev.ranked.every(row => row.score_complete === true),
+          rankedStates: (ev.ranked || []).map((item) => item?.state),
+          rankedCount: (ev.ranked || []).length,
+          openingSource: ev.openingSource,
+        },
+        {
+          ply: state.moves.length,
+          aiState: ev.aiState,
+          assistExcluded: false,
+        }
+      );
+      const learning = memoryLearningActive();
+      // One event per human move. A missed immediate win/block outranks search-derived evidence.
+      const last = tracker.events.at(-1);
+      const humanEvent = last?.kind === "human" && last.basePly === state.moves.length ? tracker.events.pop() : null;
+      const delta = humanEvent?.delta < 0 ? humanEvent.delta : round.delta || humanEvent?.delta || 0;
+      recordTrackerEvent(
+        "ai",
+        state.moves.length,
+        learning ? delta : 0,
+        learning ? round.missedDelta : 0,
+        round.tracking,
+        round.eventType
+      );
+      aiRoundInfo = { ev, assistExcluded: false, round };
+    }
+  }
 
   if (state.mode === "ai" && state.petProactive && ev.hasValidScore && ev.move) {
     const tier = getAffinityTier();
@@ -2529,6 +3686,7 @@ async function triggerAiMove() {
       if (Math.random() < tier.proactiveUndoProb) {
         state.proactiveUsed.undo = true;
         state.busy = false;
+        clearSpeech();
         state.pendingRequest = {
           type: "undo",
           ev,
@@ -2542,16 +3700,37 @@ async function triggerAiMove() {
       }
     }
 
-    // 2. Proactive Resign Check
-    const resignTriggered = ply >= XIAOJING_RULES.minPlyForProactiveResign
+    // 2. Proactive Resign Check（原门槛保留，叠加持续全败轮数与实力/错失门槛）
+    const tracker = state.gameTracker;
+    const humanThreatCount = immediateFivePoints(state.moves, state.human, SIZE).length;
+    const aiThreatCount = immediateFivePoints(state.moves, state.current, SIZE).length;
+    const missedTotal = tracker?.missedDelta || 0;
+    const resignGateOpen = canRequestProactiveResign({
+      enabled: memoryLearningActive(),
+      effective: effectiveStrength({ ...state.memory.skill, P: state.memory.skill.S + (tracker?.pDelta || 0) }),
+      missed: missedTotal,
+      consecutiveLosing: tracker?.tracking?.consecutiveLosing || 0,
+      ply,
+      minPly: XIAOJING_RULES.minPlyForProactiveResign,
+      allCandidatesChecked: ev.allCandidatesChecked === true,
+      allCandidatesLosing: ev.allCandidatesLosing && ev.ranked.every(row => row.score_complete === true),
+      doubleImmediateWin: humanThreatCount >= 2,
+      aiHasImmediateWin: aiThreatCount > 0,
+      alreadyRolled: state.proactiveRolled.resign,
+    });
+    const resignTriggered = resignGateOpen
       && !state.pendingRequest
-      && !state.proactiveRolled.resign
-      && ev.allCandidatesChecked
-      && ev.allCandidatesLosing;
+      && !state.proactiveRolled.resign;
 
     if (resignTriggered) {
       state.proactiveRolled.resign = true;
       if (Math.random() < tier.proactiveResignProb) {
+        if (state.sceneGame) {
+          state.sceneGame.aiResignRequested = true;
+          state.sceneGame.j04 = null;
+          state.sceneGame.j09Eligible = false;
+        }
+        clearSpeech();
         state.pendingRequest = {
           type: "resign",
           ev,
@@ -2582,10 +3761,19 @@ async function triggerAiMove() {
       if (Math.random() < tier.proactiveDrawProb) {
         state.proactiveUsed.draw = true;
         state.busy = false;
+        let drawText = pickProactiveDrawRequestLine(tier);
+        if (state.sceneGame?.aiRejectedHumanDraw) {
+          const e07 = petEvents.text("E07", {});
+          if (e07) {
+            drawText = e07;
+            state.sceneGame.aiRejectedHumanDraw = false;
+          }
+        }
+        clearSpeech();
         state.pendingRequest = {
           type: "draw",
           ev,
-          text: pickProactiveDrawRequestLine(tier),
+          text: drawText,
           mood: "idle",
         };
         setPetMood("idle", 0);
@@ -2596,12 +3784,38 @@ async function triggerAiMove() {
     }
   }
 
-  // 4. Normal AI Move
-  await commitAiMove(ev, { thinkDurationMs, harassedPoke, harassedDizzy });
+  // 4. Normal AI Move（隐藏记忆只影响第 2..10 手，第 1 手与第 11 手起绝不改动）
+  let chosenEv = ev;
+  if (memoryLearningActive() && state.mode === "ai" && chosenEv.move) {
+    const resultPly = state.moves.length + 1;
+    const aiPlayer = state.current;
+    if (memoryInfluencesPly(resultPly)) {
+      const multi = Array.isArray(chosenEv.ranked) && chosenEv.ranked.length >= 2;
+      if (!isMemoryChoiceProtected(chosenEv, state.moves, aiPlayer, multi)) {
+        if (multi) {
+          chosenEv = rerankEvWithMemory(chosenEv, state.moves, aiPlayer);
+        } else {
+          const explored = await exploreBookOpening(chosenEv, gen, state.moves, aiPlayer, resultPly);
+          if (explored === null) return;
+          chosenEv = explored;
+        }
+      }
+    }
+  }
+  if (state.gameGen !== gen) return;
+  state.lastEval = chosenEv;
+  await commitAiMove(chosenEv, { thinkDurationMs, harassedPoke, harassedDizzy, roundInfo: aiRoundInfo });
 }
 
 async function handleBoardClick(event) {
-  if (state.replay || state.busy || state.pendingRequest) return;
+  if (state.replay || state.pendingRequest) return;
+  if (state.busy && !state.analyzing) {
+    if (state.mode === "ai" && state.current !== state.human && state.winner === null) {
+      const key = matchScenes.tap(true);
+      if (key) scene(key);
+    }
+    return;
+  }
   if (state.winner !== null) {
     const tier = getAffinityTier();
     speak(pickFresh(tier.lv <= 2
@@ -2653,6 +3867,11 @@ async function handleBoardClick(event) {
   const canvas = boardEl();
   const rect = canvas.getBoundingClientRect();
   const pt = canvasPoint(event.clientX - rect.left, event.clientY - rect.top, rect.width);
+  if (pt && state.moves.some(m => m.r === pt.r && m.c === pt.c)) {
+    const key = matchScenes.tap(false);
+    if (key) scene(key);
+    return;
+  }
   if (pt) await playMove(pt, false);
 }
 
@@ -2662,34 +3881,74 @@ function canvasPoint(x, y, size) {
   const c = Math.round((x - pad) / cell);
   const r = Math.round((y - pad) / cell);
   if (r < 0 || r >= SIZE || c < 0 || c >= SIZE) return null;
-  if (state.moves.some((m) => m.r === r && m.c === c)) return null;
   return { r, c };
 }
 
 async function playMove(pt, fromAssist) {
-  if (state.busy || state.pendingRequest || state.winner !== null) return;
+  const gen = state.gameGen;
+  try {
+    await placeStone(pt, fromAssist, gen);
+  } catch (err) {
+    gameActionFailed(err, gen);
+  }
+}
+
+async function placeStone(pt, fromAssist, gen) {
+  if (state.pendingRequest || state.winner !== null) return;
   if (!fromAssist && state.mode === "ai" && state.current !== state.human) return;
+  if (state.busy && !state.analyzing) return;
+  const sg = state.sceneGame;
+  const nowMove = Date.now();
+  const idleBeforeMove = nowMove - (state.petLastActiveAt || nowMove);
+  state.petLastActiveAt = nowMove;
+  const interruptedAnalysis = Boolean(state.analyzing);
+  const suggestedBefore = state.suggestion;
+  const suggestedEvalBefore = state.lastEval;
+  if (state.analyzing) cancelActiveAnalysis();
   state.busy = true;
   state.error = null;
   state.consecutiveDrawOffers = 0;
+  if (sg) { sg.menuToggleCount = 0; sg.menuHadAnalyze = false; sg.i01Pending = false; }
   clearSpeech();
   render();
 
   clearPlayerIdleReminder();
   const moveGapMs = state.playerTurnStartedAt ? (Date.now() - state.playerTurnStartedAt) : 9999;
+  const previousMoves = state.moves.map(({ r, c, player }) => ({ r, c, player }));
+  const mover = state.current;
+  const plyBefore = previousMoves.length;
+  const followedSuggestion = state.mode === "ai" && (
+    fromAssist
+    || (suggestedBefore && pt.r === suggestedBefore.r && pt.c === suggestedBefore.c)
+  );
+  const assistRound = state.mode === "ai" && (
+    fromAssist
+    || followedSuggestion
+    || state.gameTracker?.assistAdvisedPly === plyBefore
+  );
+  const moved = await call("move_stone", { r: pt.r, c: pt.c, player: mover });
+  if (state.gameGen !== gen) return;
+  if (sg && state.playerTurnStartedAt && moveGapMs < 180000) {
+    sg.playerMoveGaps.push(moveGapMs);
+    if (sg.playerMoveGaps.length > 8) sg.playerMoveGaps.shift();
+  }
   if (state.mode === "ai" && moveGapMs < 1500) {
     state.fastMoveStreak += 1;
   } else {
     state.fastMoveStreak = 0;
   }
 
-  const followedSuggestion = state.mode === "ai" && (
-    fromAssist
-    || (state.suggestion && pt.r === state.suggestion.r && pt.c === state.suggestion.c)
-  );
   if (followedSuggestion) {
+    if (state.gameTracker) state.gameTracker.adoptedPly = state.gameTracker.adoptedPly ?? state.moves.length + 1;
     state.usedAssistInPvE = true;
     state.adoptedAssistCount += 1;
+    if (sg) {
+      sg.assistMissStreak = 0;
+      sg.adoptedCoord = suggestedBefore ? coordText(suggestedBefore) : null;
+      sg.adoptedPly = state.moves.length;
+      sg.adoptedSuggestion = { ply: state.moves.length, blackScore: suggestedEvalBefore?.blackScore, human: suggestedEvalBefore?.humanPerspective };
+      sg.i08Pending = null;
+    }
     if (state.adoptedAssistCount <= 2) {
       const tier = getAffinityTier();
       state.preserveSpeechOnce = true;
@@ -2728,35 +3987,106 @@ async function playMove(pt, fromAssist) {
         ]), tier.lv <= 2 ? "smug" : "idle", 3600);
   }
 
-  const moved = await call("move_stone", { r: pt.r, c: pt.c, player: state.current });
   playStoneSound(false);
   state.moves = parseMoves(moved.moves);
   state.current = state.moves.length % 2 === 0 ? 1 : 2;
   state.winner = moved.winner ?? null;
   state.suggestion = null;
 
+  // 玩家落子成功后的主动/半主动台词：不伪造未完成分析结果。
+  if (sg) {
+    const landed = state.moves[state.moves.length - 1];
+    if (interruptedAnalysis) scene("D01", "think", { turnId: `d01-${plyBefore}` });
+    if (state.mode === "ai" && suggestedBefore && !followedSuggestion) {
+      sg.assistMissStreak = (sg.assistMissStreak || 0) + 1;
+      const d02Key = sg.assistMissStreak >= 3 ? "D02B" : "D02A";
+      scene(d02Key, sg.assistMissStreak >= 3 ? "smug" : "idle", { turnId: `d02-${plyBefore}` });
+      sg.pendingMissedSuggestion = {
+        ply: plyBefore + 1,
+        coord: coordText(suggestedBefore),
+        blackScore: suggestedEvalBefore?.blackScore,
+        human: state.human,
+      };
+      if (sg.i08Pending && !(landed.r === sg.i08Pending.r && landed.c === sg.i08Pending.c)) {
+        sg.i08Pending.actualPly = plyBefore + 1;
+      }
+    }
+    if (sg.undoLastRemoved && landed && landed.r === sg.undoLastRemoved.r && landed.c === sg.undoLastRemoved.c && state.moves.length === sg.undoLastRemoved.ply) {
+      scene("E03", "think", { turnId: `e03-${plyBefore}` });
+      sg.undoLastRemoved = null;
+    } else if (sg.undoRepeatPly >= 2) {
+      scene("E03", "think", { turnId: `e03r-${plyBefore}` });
+      sg.undoRepeatPly = 0;
+    }
+    if (idleBeforeMove >= 120000) scene("G04B", "idle", { turnId: `g04b-${plyBefore}` });
+  }
+
+  if (state.mode === "ai" && mover === state.human) {
+    matchScenes.human(state.moves, moveGapMs, suggestedBefore);
+    if (sg) sg.humanTurnCount = (sg.humanTurnCount || 0) + 1;
+    const playedPoint = { r: pt.r, c: pt.c };
+    if (memoryLearningActive()) {
+      const humanEvent = evaluateHumanTurnEvent({
+        previousMoves,
+        playedPoint,
+        humanPlayer: state.human,
+        humanWon: state.winner === state.human,
+        assistExcluded: assistRound,
+        size: SIZE,
+      });
+      if (humanEvent.event && (humanEvent.delta || humanEvent.event)) {
+        recordTrackerEvent(
+          "human",
+          state.moves.length,
+          humanEvent.delta,
+          0,
+          { ...state.gameTracker.tracking },
+          humanEvent.event
+        );
+      }
+    }
+    if (state.gameTracker) {
+      state.gameTracker.assistRoundPending = assistRound;
+      if (state.gameTracker.assistAdvisedPly === plyBefore) state.gameTracker.assistAdvisedPly = null;
+    }
+  }
+
   if (state.winner !== null) {
+    clearSpeech();
     await archiveGame();
+    if (state.gameGen !== gen) return;
+    settleGameMemory({
+      outcome: state.winner === state.human ? "human_win" : state.winner === 0 ? "draw" : "human_loss",
+      endedByResign: false,
+    });
     state.busy = false;
+    const sgEnd2 = state.sceneGame;
+    if (state.mode === "ai" && sgEnd2) {
+      if (state.winner === state.human) sgEnd2.lossAt = Date.now();
+      else if (state.winner !== 0) sgEnd2.aiWon = true;
+    }
+    const endScenePlayed = state.mode === "ai" ? runEndScenes(false) : false;
     if (state.mode === "ai") {
       const reward = (state.winner === state.human || state.moves.length >= XIAOJING_RULES.longGameAffinityPly) ? 4 : 2;
       settleEndReward(reward);
       const tier = getAffinityTier();
       const isBlitz = state.moves.length <= 12;
-      if (state.winner === state.human && state.aiWasWinning) {
-        speak(pickFresh([
+      if (endScenePlayed) {
+        // 正式特殊赛后句已播
+      } else if (state.winner === state.human && state.aiWasWinning) {
+        speakResult(pickFresh([
           "呜哇！！刚才明明是我大优的，怎么被你硬生生翻盘了啦！",
           "惊天大逆转？！小鲸刚才明明占尽上风的说…服气了服气了！",
           "居然从绝境翻盘反杀我了！你这盘韧性太强啦！",
         ]), "panic", 5200);
       } else if (state.winner === state.human && isBlitz) {
-        speak(pickFresh([
+        speakResult(pickFresh([
           "诶？！十几手就被你秒了？！小鲸刚才是不是还没睡醒啊…",
           "闪电战翻车啦！才下这么几步就被五连了，快重开一局！",
           "呜哇好快的速杀！热身都还没结束就被你赢走啦！",
         ]), "panic", 5200);
       } else {
-        speak(
+        speakResult(
           state.winner === state.human
             ? pickFresh(tier.lv <= 2
                 ? [
@@ -2781,7 +4111,7 @@ async function playMove(pt, fromAssist) {
       }
     } else {
       const winLabel = state.winner === 0 ? "和棋" : `${playerName(state.winner)}方`;
-      speak(pickFresh(state.winner === 0
+      speakResult(pickFresh(state.winner === 0
         ? [
             "双方握手言和！小鲸搬小板凳看得好过瘾～",
             "势均力敌的一盘好棋！要不要换小鲸上场来一局？",
@@ -2793,6 +4123,7 @@ async function playMove(pt, fromAssist) {
             `裁判小鲸宣布：本局${winLabel}胜出！要不要再来一盘？`,
           ]), "smug", 4800);
     }
+    scheduleG09();
     render();
     return;
   }
@@ -2807,74 +4138,191 @@ async function playMove(pt, fromAssist) {
 }
 
 async function analyzeCurrent() {
+  if (state.page !== "game" || state.replay || state.pendingRequest || !state.started || state.winner !== null) return;
+  if (state.busy) return;
+  if (state.mode === "ai" && state.current !== state.human) return;
+  const gen = state.gameGen;
+  const seq = ++state.analysisSeq;
+  const player = state.current;
+  state.analyzing = true;
   state.busy = true;
   state.error = null;
+  const sgA = state.sceneGame;
+  const panelGreeted = sgA?.i01Pending;
+  if (sgA) { sgA.menuHadAnalyze = true; sgA.i01Pending = false; sgA.menuToggleCount = 0; }
+  // 请求时提示（P2），正式结果到来时由 P1 让位。
+  if (state.mode === "ai" && sceneMemoryAllowed() && sgA) {
+    let reqScenePlayed = false;
+    if (panelGreeted) {
+      state.preserveSpeechOnce = true;
+    } else if (sgA.aiResignRejected) {
+      reqScenePlayed = scene("I04", "think", { turnId: `i04-${state.moves.length}-${seq}` });
+    } else if (petIsSustainedLosing() || Math.random() < 0.08) {
+      const tr = state.gameTracker?.tracking;
+      const longer = (tr?.consecutiveLosing || 0) >= 4 || (tr?.maintainedCount || 0) >= 1;
+      reqScenePlayed = scene(longer ? "I03B" : "I03A", "think", { turnId: `i03-${state.moves.length}-${seq}` });
+    } else if (state.prevAiTurn?.aiState === 1) {
+      reqScenePlayed = scene("I05", "idle", { turnId: `i05-${state.moves.length}-${seq}` });
+    }
+    if (reqScenePlayed) state.preserveSpeechOnce = true;
+    sgA.humanTurnRequested = { ...(sgA.humanTurnRequested || {}), [(sgA.humanTurnCount || 0) + 1]: true };
+  } else if (state.mode === "local" && sgA) {
+    sgA.localAssistLog = [...(sgA.localAssistLog || []), player].slice(-4);
+  }
   scheduleThinkMood();
   render();
-  const res = await call("analyze", { player: state.current });
-  const ev = evalFromAnalyze(res, state.current);
-  state.lastEval = ev;
-  state.suggestion = ev.move;
-  state.busy = false;
-  clearThinkMood();
-  render();
-  if (state.mode === "ai") {
-    state.assistAnalyzeCount += 1;
-    const tier = getAffinityTier();
-    if (state.assistAnalyzeCount >= 3) {
-      speak(pickFresh(tier.lv <= 2
-        ? [
-            `这局已经问我 ${state.assistAnalyzeCount} 次啦！${ev.coord} 标好了，干脆让小鲸自己跟自己下算了～`,
-            `第 ${state.assistAnalyzeCount} 次借算力！走 ${ev.coord}，再问小鲸要收咨询费咯！`,
-            `又来抄作业呀？${ev.coord} 给你，下盘试着自己多算两步嘛～`,
-          ]
-        : [
-            `嘿嘿这局都喊军师 ${state.assistAnalyzeCount} 次咯，走 ${ev.coord}，下完记得请小鲸吃小鱼干呀～`,
-            `第 ${state.assistAnalyzeCount} 次军师支援送达！试试 ${ev.coord}，小鲸随时罩着你～`,
-            `虽然这局问了好几次，不过看在咱俩交情份上，${ev.coord} 依然倾囊相授！`,
-          ]), tier.lv >= 4 ? "idle" : "smug");
-    } else if (tier.lv >= 4) {
-      speak(pickFresh([
-        `才、才不是想帮你呢…${ev.coord} 标在棋盘上了，快下吧～`,
-        `悄悄帮你算好啦，${ev.coord} 这步最稳哦～`,
-        `帮着你打我自己什么的…好吧，试试 ${ev.coord} 吧！`,
-        `只给你看这一次哦，${ev.coord} 是目前最优解～`,
-        `小鲸偷偷把杀招写在 ${ev.coord} 了，接好咯！`,
-        `嗯…如果我是你的话，这一手会走 ${ev.coord} 哦～`,
-      ]), "idle");
-    } else if (tier.lv <= 2) {
-      speak(pickFresh([
-        "杂鱼~打不过小鲸就找小鲸自己打自己？真不要脸呢～",
-        `行吧行吧，${ev.coord} 给你标出来了，抄作业总行了吧～`,
-        "每步都要问小鲸，那这盘到底是谁在下呀？",
-        `喏，${ev.coord}！顺便提醒你，左右互搏输了可别哭哦～`,
-        "脑袋已经彻底放弃思考了吗？真拿你没办法呢～",
-        `连 ${ev.coord} 都看不出来呀，小鲸教你下好了！`,
-        `算完啦，走 ${ev.coord}！别又手滑点歪了哦～`,
-      ]), "smug");
-    } else {
-      speak(pickFresh([
-        "居然找对手小鲸开外挂？左右互搏输了可别赖我哦～",
-        `标在 ${ev.coord} 啦，抄完这手记得靠自己想想下一步！`,
-        "又来找我借算力？下次赢了不许吹牛哦～",
-        `帮你看了一眼，${ev.coord} 挺不错的，接好咯！`,
-        `这一手推荐 ${ev.coord}，不过接下来的应对小鲸可不放水哦～`,
-        `点在 ${ev.coord} 就能稳住节奏，谢礼待会再算！`,
-      ]), "smug");
+  let hadAnalysisError = false;
+  try {
+    const res = await call("analyze", { player, assist: true });
+    if (state.analysisSeq !== seq || state.gameGen !== gen || !state.analyzing) return;
+    const ev = evalFromAnalyze(res, player);
+    // 结果必须替换面板寒暄，即使引擎比思考动效更快返回。
+    clearSpeech();
+    state.preserveSpeechOnce = false;
+    state.lastEval = ev;
+    state.suggestion = ev.move;
+    if (state.mode === "ai" && state.gameTracker) {
+      state.gameTracker.assistAdvisedPly = state.moves.length;
     }
-  } else {
-    speak(pickFresh([
-      `军师小鲸建议下在 ${ev.coord}，去把对面打哭吧！`,
-      `这步下 ${ev.coord}，对面绝对头皮发麻～`,
-      `听小鲸的，落子 ${ev.coord}，节奏直接拿捏！`,
-      `算透啦！${ev.coord} 一手下去对面基本没戏～`,
-      `看好了，${ev.coord} 就是这盘的胜负手，快落子！`,
-      `对面防线漏在这儿啦——直接戳 ${ev.coord}！`,
-    ]), "smug");
+    if (sgA) {
+      const humanPersp = (score) => (state.human === 1 ? score : -score);
+      const newP = ev.hasValidScore ? humanPersp(ev.blackScore) : null;
+      if (sgA.pendingMissedSuggestion && newP !== null && Number.isFinite(sgA.pendingMissedSuggestion.blackScore)) {
+        const oldP = humanPersp(sgA.pendingMissedSuggestion.blackScore);
+        const diff = newP - oldP;
+        if (Math.abs(diff) >= 150) sgA.d03Verdict = diff >= 0 ? "improved" : "worse";
+        sgA.pendingMissedSuggestion = null;
+      }
+      if (sgA.adoptedSuggestion && newP !== null && Number.isFinite(sgA.adoptedSuggestion.blackScore)) {
+        const oldP = humanPersp(sgA.adoptedSuggestion.blackScore);
+        if (newP - oldP >= 150) sgA.d04 = true;
+        sgA.adoptedSuggestion = null;
+      }
+      const humanAdv = ev.hasValidScore ? newP : -9999;
+      sgA.recentAnalysisAdvantage = humanAdv >= 280;
+      sgA.recentAnalysisPly = state.moves.length;
+      if (state.mode === "ai" && ev.move && ev.coord !== "--") {
+        sgA.i08Pending = ev.aiState === -1 && ev.hasValidScore ? { ply: state.moves.length, r: ev.move.r, c: ev.move.c, coord: ev.coord, actualPly: null } : null;
+      }
+      hadAnalysisError = Boolean(sgA.analysisError);
+      sgA.analysisError = false;
+    }
+    if (state.mode === "ai") {
+      state.assistAnalyzeCount += 1;
+      const tier = getAffinityTier();
+      let formalAssistPlayed = false;
+      if (sgA && ev.move && ev.coord !== "--") {
+        // I06：本次辅助实际返回玩家视角硬胜且有合法建议点。
+        if (ev.hasValidScore && ev.aiState === -1 && Math.random() < 0.5) {
+          if (scene("I06", "idle", { coord: ev.coord, turnId: `i06-${state.moves.length}-${seq}` })) {
+            formalAssistPlayed = true;
+          }
+        }
+        // D05：连续五个玩家回合中至少四回合求助（替换普通多次求助句）。
+        if (!formalAssistPlayed && sgA) {
+          const turnNow = (sgA.humanTurnCount || 0) + 1;
+          const req = sgA.humanTurnRequested || {};
+          let hits = 0;
+          for (let t = turnNow - 4; t <= turnNow; t++) if (t >= 1 && req[t]) hits += 1;
+          if (turnNow >= 5 && hits >= 4) {
+            if (scene("D05", "smug", { coord: ev.coord, turnId: `d05-${state.moves.length}-${seq}` })) {
+              formalAssistPlayed = true;
+            }
+          }
+        }
+      }
+      let suppressAssistLine = formalAssistPlayed;
+      if (!formalAssistPlayed && hadAnalysisError && sgA) {
+        if (ev.move && scene("G20", "idle", { coord: ev.coord, turnId: `g20-${state.moves.length}-${seq}` })) suppressAssistLine = true;
+      }
+      if (suppressAssistLine) {
+        // 正式结果/恢复提示优先，普通建议句让位。
+      } else if (state.assistAnalyzeCount >= 3) {
+        speakResult(pickFresh(tier.lv <= 2
+          ? [
+              `这局已经问我 ${state.assistAnalyzeCount} 次啦！${ev.coord} 标好了，干脆让小鲸自己跟自己下算了～`,
+              `第 ${state.assistAnalyzeCount} 次借算力！走 ${ev.coord}，再问小鲸要收咨询费咯！`,
+              `又来抄作业呀？${ev.coord} 给你，下盘试着自己多算两步嘛～`,
+            ]
+          : [
+              `嘿嘿这局都喊军师 ${state.assistAnalyzeCount} 次咯，走 ${ev.coord}，下完记得请小鲸吃小鱼干呀～`,
+              `第 ${state.assistAnalyzeCount} 次军师支援送达！试试 ${ev.coord}，小鲸随时罩着你～`,
+              `虽然这局问了好几次，不过看在咱俩交情份上，${ev.coord} 依然倾囊相授！`,
+            ]), tier.lv >= 4 ? "idle" : "smug");
+      } else if (tier.lv >= 4) {
+        speakResult(pickFresh([
+          `才、才不是想帮你呢…${ev.coord} 标在棋盘上了，快下吧～`,
+          `悄悄帮你算好啦，${ev.coord} 这步最稳哦～`,
+          `帮着你打我自己什么的…好吧，试试 ${ev.coord} 吧！`,
+          `只给你看这一次哦，${ev.coord} 是目前最优解～`,
+          `小鲸偷偷把杀招写在 ${ev.coord} 了，接好咯！`,
+          `嗯…如果我是你的话，这一手会走 ${ev.coord} 哦～`,
+        ]), "idle");
+      } else if (tier.lv <= 2) {
+        speakResult(pickFresh([
+          "杂鱼~打不过小鲸就找小鲸自己打自己？真不要脸呢～",
+          `行吧行吧，${ev.coord} 给你标出来了，抄作业总行了吧～`,
+          "每步都要问小鲸，那这盘到底是谁在下呀？",
+          `喏，${ev.coord}！顺便提醒你，左右互搏输了可别哭哦～`,
+          "脑袋已经彻底放弃思考了吗？真拿你没办法呢～",
+          `连 ${ev.coord} 都看不出来呀，小鲸教你下好了！`,
+          `算完啦，走 ${ev.coord}！别又手滑点歪了哦～`,
+        ]), "smug");
+      } else {
+        speakResult(pickFresh([
+          "居然找对手小鲸开外挂？左右互搏输了可别赖我哦～",
+          `标在 ${ev.coord} 啦，抄完这手记得靠自己想想下一步！`,
+          "又来找我借算力？下次赢了不许吹牛哦～",
+          `帮你看了一眼，${ev.coord} 挺不错的，接好咯！`,
+          `这一手推荐 ${ev.coord}，不过接下来的应对小鲸可不放水哦～`,
+          `点在 ${ev.coord} 就能稳住节奏，谢礼待会再算！`,
+        ]), "smug");
+      }
+    } else {
+      let localScenePlayed = false;
+      if (sgA && ev.move && ev.coord !== "--") {
+        const log = sgA.localAssistLog || [];
+        const last = log[log.length - 1], prev = log[log.length - 2];
+        if (last && prev && last !== prev) {
+          if (scene("D06", "idle", { coord: ev.coord, turnId: `d06-${state.moves.length}-${seq}` })) {
+            localScenePlayed = true;
+            sgA.localAssistLog = [];
+          }
+        }
+      }
+      if (!localScenePlayed && hadAnalysisError && sgA) {
+        if (ev.move && scene("G20", "idle", { coord: ev.coord, turnId: `g20-${state.moves.length}-${seq}` })) localScenePlayed = true;
+      }
+      if (!localScenePlayed) {
+        speakResult(pickFresh([
+          `军师小鲸建议下在 ${ev.coord}，去把对面打哭吧！`,
+          `这步下 ${ev.coord}，对面绝对头皮发麻～`,
+          `听小鲸的，落子 ${ev.coord}，节奏直接拿捏！`,
+          `算透啦！${ev.coord} 一手下去对面基本没戏～`,
+          `看好了，${ev.coord} 就是这盘的胜负手，快落子！`,
+          `对面防线漏在这儿啦——直接戳 ${ev.coord}！`,
+        ]), "smug");
+      }
+    }
+  } catch (err) {
+    if (state.analysisSeq !== seq || state.gameGen !== gen || !state.analyzing) return;
+    markGameMemoryAbnormal();
+    if (state.sceneGame) state.sceneGame.analysisError = true;
+    state.error = String(err);
+  } finally {
+    if (state.analysisSeq === seq && state.gameGen === gen && state.analyzing) {
+      state.analyzing = false;
+      state.busy = false;
+      state.dizzyHoldUntil = 0;
+      clearThinkMood();
+      if (state.petMood === "think" || state.petMood === "dizzy") setPetMood("idle");
+      render();
+    }
   }
 }
 
 async function undoMove() {
+  const gen = state.gameGen;
   const tier = getAffinityTier();
   if (state.mode === "ai" && state.undoCount >= tier.maxUndos) {
     addAffinity(-1);
@@ -2892,11 +4340,36 @@ async function undoMove() {
   state.error = null;
   render();
   const by = state.mode === "ai" ? "human" : "last";
+  const sgU = state.sceneGame;
+  const prevMovesBeforeUndo = state.moves.map(({ r, c, player }) => ({ r, c, player }));
+  const hadSuggestionBeforeUndo = Boolean(state.suggestion) || Boolean(sgU && sgU.adoptedPly != null && prevMovesBeforeUndo.length - sgU.adoptedPly <= 2);
   const res = await call("undo", { humanPlayer: state.human, by });
+  if (state.gameGen !== gen) return;
+  clearSpeech();
   state.moves = parseMoves(res.moves);
   state.current = state.moves.length % 2 === 0 ? 1 : 2;
   state.winner = res.winner ?? null;
   state.suggestion = null;
+  if (state.gameTracker) state.gameTracker.hadUndo = true;
+  rollbackGameMemory(state.moves.length);
+  sceneRollback(state.moves.length);
+  if (sgU && state.mode === "ai") {
+    sgU.j04 = null;
+    const wasHumanUndid = sgU.humanUndid;
+    sgU.humanUndid = true;
+    if (!wasHumanUndid && sgU.aiUndid && !sgU.e04Played) {
+      if (scene("E04", "smug", { turnId: `e04-${state.moves.length}-${state.undoCount}` })) sgU.e04Played = true;
+    }
+    const removed = prevMovesBeforeUndo[state.moves.length];
+    if (removed && removed.player === state.human) {
+      const same = sgU.undoLastRemoved && sgU.undoLastRemoved.r === removed.r && sgU.undoLastRemoved.c === removed.c && sgU.undoLastRemoved.ply === state.moves.length + 1;
+      sgU.undoRepeatPly = same ? (sgU.undoRepeatPly || 1) + 1 : 1;
+      sgU.undoLastRemoved = { r: removed.r, c: removed.c, ply: state.moves.length + 1 };
+    }
+    if (hadSuggestionBeforeUndo) {
+      scene("D07", "think", { turnId: `d07-${state.moves.length}-${state.undoCount}` });
+    }
+  }
   state.undoCount += 1;
   state.busy = false;
   render();
@@ -2926,10 +4399,13 @@ async function undoMove() {
 }
 
 async function handleDrawOffer() {
+  const gen = state.gameGen;
   if (state.mode !== "ai") {
     state.winner = 0;
     state.suggestion = null;
+    clearSpeech();
     await archiveGame();
+    if (state.gameGen !== gen) return;
     render();
     return;
   }
@@ -2950,6 +4426,7 @@ async function handleDrawOffer() {
   scheduleThinkMood();
   render();
   const res = await call("analyze", { player: state.current });
+  if (state.gameGen !== gen) return;
   const ev = evalFromAnalyze(res, state.current);
   state.lastEval = ev;
   state.busy = false;
@@ -2968,6 +4445,7 @@ async function handleDrawOffer() {
   }
 
   if (!accept) {
+    if (state.sceneGame) state.sceneGame.aiRejectedHumanDraw = true;
     if (state.consecutiveDrawOffers >= 2) addAffinity(-1);
     render();
     speak(pickFresh([
@@ -2976,20 +4454,32 @@ async function handleDrawOffer() {
       "打不过就想和稀泥呀？门都没有！",
       "这局面跟我提和棋，你当小鲸看不懂棋盘吗？哼！",
     ]), "smug");
+    const genE09 = state.gameGen;
+    if (sceneMemoryAllowed() && state.consecutiveDrawOffers >= 3) {
+      setTimeout(() => {
+        if (state.gameGen === genE09 && state.mode === "ai" && state.winner === null && !state.busy && !state.pendingRequest) {
+          sceneWithFallback("E09B", "E09", "idle", { turnId: `e09draw-${genE09}` });
+        }
+      }, 4600);
+    }
     triggerPetBounce();
     return;
   }
 
   state.winner = 0;
   state.suggestion = null;
+  clearSpeech();
   await archiveGame();
+  if (state.gameGen !== gen) return;
+  settleGameMemory({ outcome: "draw", endedByResign: false });
+  runEndScenes(false);
   if (state.moves.length >= XIAOJING_RULES.normalDrawAffinityMinPly) {
     settleEndReward(2);
   } else {
     state.endRewardSettled = true;
   }
   render();
-  speak(
+  speakResult(
     ev.aiAdvantage < -80 || ev.aiState === -1
       ? pickFresh([
           "算你识趣…咳，勉为其难同意和棋，下次可不让了！",
@@ -3006,29 +4496,47 @@ async function handleDrawOffer() {
 }
 
 async function handleResign() {
+  const gen = state.gameGen;
   state.winner = state.mode === "ai" ? (state.human === 1 ? 2 : 1) : (state.current === 1 ? 2 : 1);
   state.suggestion = null;
+  if (state.gameTracker) state.gameTracker.endedByResign = true;
+  const sgResign = state.sceneGame;
+  if (sgResign && state.mode === "ai" && sgResign.recentAnalysisPly != null) {
+    sgResign.recentAnalysisAdvantage = Boolean(sgResign.recentAnalysisAdvantage && state.moves.length - sgResign.recentAnalysisPly <= 3);
+  }
+  clearSpeech();
   await archiveGame();
+  if (state.gameGen !== gen) return;
+  settleGameMemory({ outcome: "human_loss", endedByResign: true });
   if (state.mode === "ai") {
+    const streak = petEvents.noteHumanResign();
+    const endPlayed = runEndScenes(true);
     if (state.moves.length < XIAOJING_RULES.shortResignThresholdPly) settleEndReward(-1);
     else settleEndReward(1);
-    speak(
-      state.moves.length < XIAOJING_RULES.shortResignThresholdPly
-        ? pickFresh([
-            "才下几步就认输啦？你也太敷衍小鲸了吧！",
-            "喂！开局还没热身就投降，你逃跑得也太快了！",
-            "几手就点认输，小鲸的棋艺还没来得及展示呢！",
-          ])
-        : pickFresh([
-            "这就认输啦？早点投降省脑细胞嘛，再来一局？",
-            "承让承让～小鲸又拿一胜！",
-            "识时务者为俊杰呢～休息一下再来挑战小鲸吧！",
-            "投子认负咯，记得去「记忆」里复盘看看哪步走漏了哦～",
-          ]),
-      state.moves.length < XIAOJING_RULES.shortResignThresholdPly ? "panic" : "smug",
-      4800
-    );
+    let resignLinePlayed = endPlayed;
+    if (!resignLinePlayed && sceneMemoryAllowed() && streak >= 3) {
+      if (sceneWithFallback("E09A", "E09", "idle", { turnId: `e09-${state.gameGen}` })) resignLinePlayed = true;
+    }
+    if (!resignLinePlayed) {
+      speakResult(
+        state.moves.length < XIAOJING_RULES.shortResignThresholdPly
+          ? pickFresh([
+              "才下几步就认输啦？你也太敷衍小鲸了吧！",
+              "喂！开局还没热身就投降，你逃跑得也太快了！",
+              "几手就点认输，小鲸的棋艺还没来得及展示呢！",
+            ])
+          : pickFresh([
+              "这就认输啦？早点投降省脑细胞嘛，再来一局？",
+              "承让承让～小鲸又拿一胜！",
+              "识时务者为俊杰呢～休息一下再来挑战小鲸吧！",
+              "投子认负咯，记得去「记忆」里复盘看看哪步走漏了哦～",
+            ]),
+        state.moves.length < XIAOJING_RULES.shortResignThresholdPly ? "panic" : "smug",
+        4800
+      );
+    }
   }
+  scheduleG09();
   render();
 }
 
@@ -3043,7 +4551,81 @@ async function archiveGame() {
     moves: state.moves.map(({ r, c, player }) => ({ r, c, player })),
   };
   state.records = [record, ...state.records];
+  const sg = state.sceneGame;
+  if (sg && state.mode === "ai") {
+    const hadReversal = Boolean(sg.hadReversal || state.aiWasWinning || state.humanWasWinning);
+    petEvents.saveReplayMark(record.id, {
+      hadReversal,
+      reversalStep: sg.reversalStep || null,
+      at: record.at,
+    });
+  }
   await call("write_records", { records: state.records });
+}
+
+function playEndScene(key, mood, vars = {}) {
+  const ok = scene(key, mood, { result: true, vars, turnId: `end-${state.gameGen}` });
+  if (ok && state.sceneGame) state.sceneGame.endingSpecific = true;
+  return ok;
+}
+
+// 赛果确认后统一按优先级播放；返回是否已播正式特殊句（调用方据此跳过旧池赛果句）。
+function runEndScenes(endedByResign = false) {
+  if (state.mode !== "ai" || !state.started) return false;
+  const sg = state.sceneGame;
+  if (!sg) return false;
+  const outcome = state.winner === 0 ? "draw" : state.winner === state.human ? "human_win" : "human_loss";
+  petEvents.noteGameEnd({ mode: state.mode, outcome, winner: state.winner, humanPlayer: state.human });
+  const aiCount = state.records.filter((r) => r.mode === "ai").length;
+  const g06Key = petEvents.noteAiGamesCount(aiCount);
+  if (g06Key) {
+    const generation = state.gameGen;
+    setTimeout(() => {
+      if (generation === state.gameGen && state.winner !== null && !state.busy && !state.pendingRequest && state.gameTracker?.settled) {
+        scene(g06Key, "idle", { vars: { games: aiCount }, turnId: `g06-${state.gameGen}` });
+      }
+    }, 5400);
+  }
+  const tracker = state.gameTracker;
+  const summary = !endedByResign && state.memoryEnabled && tracker?.learningEligible && !tracker.abnormal
+    ? matchScenes.finish(state.moves,state.human,state.winner,state.records.slice(1),state.memory.skill.S,tracker.pDelta,tracker.missedDelta,state.undoCount) : "";
+  if (outcome === "draw") return false;
+  const win = outcome === "human_win";
+  const loss = outcome === "human_loss";
+  if (win) {
+    if (sg.aiResignRejected && playEndScene("E01B", "panic")) return true;
+    if (sg.aiUndoAccepted && playEndScene("E02B", "panic")) return true;
+    if (sg.aiRejectedHumanDraw && playEndScene("E06B", "panic")) return true;
+    if (state.undoCount >= 2 && playEndScene("E05A", "idle")) return true;
+    if (sg.lastTauntPly != null && state.moves.length - sg.lastTauntPly <= 8) {
+      const key = state.aiWasWinning ? "E11A" : "E11B";
+      if (playEndScene(key, "think")) return true;
+    }
+    if (sg.lastAiWasLosing && (tracker?.tracking?.consecutiveLosing || 0) >= 3 && !endedByResign) {
+      const independent = !state.usedAssistInPvE && !state.assistAnalyzeCount && state.undoCount === 0 && state.gameTracker?.adoptedPly == null;
+      if (playEndScene(independent ? "J08B" : "J08A", "idle")) return true;
+    }
+    if (state.gameTracker?.adoptedPly != null && playEndScene("I07", "smug")) return true;
+    if (sg.i08Confirmed && playEndScene("I08", "idle")) return true;
+    if (sg.d03Verdict && playEndScene(sg.d03Verdict === "improved" ? "D03A" : "D03B", sg.d03Verdict === "improved" ? "idle" : "think")) return true;
+    if (sg.d04 && playEndScene("D04", "smug")) return true;
+    if (summary && playEndScene(summary, matchMood(summary))) return true;
+    if (!endedByResign && !state.usedAssistInPvE && !state.assistAnalyzeCount && state.undoCount === 0 && !sg.i08Confirmed && !sg.d03Verdict && playEndScene("E13A", "idle")) return true;
+  } else if (loss) {
+    if (endedByResign && sg.recentAnalysisAdvantage && playEndScene("E08", "think")) return true;
+    if (sg.aiResignRejected && playEndScene("E01A", "smug")) return true;
+    if (sg.aiUndoAccepted && playEndScene("E02A", "smug")) return true;
+    if (sg.humanRejectedAiDraw && playEndScene("E06A", "smug")) return true;
+    if (sg.lastPraisePly != null && state.moves.length - sg.lastPraisePly <= 2 && playEndScene("E12", "idle")) return true;
+    if (sg.i08Confirmed && playEndScene("I08", "idle")) return true;
+    if (sg.j09Eligible && !endedByResign && playEndScene("J09", "smug")) return true;
+    if (sg.d03Verdict && playEndScene(sg.d03Verdict === "improved" ? "D03A" : "D03B", sg.d03Verdict === "improved" ? "idle" : "think")) return true;
+    if (sg.d04 && playEndScene("D04", "smug")) return true;
+    if (state.undoCount >= 2 && playEndScene("E05B", "smug")) return true;
+    if (summary && playEndScene(summary, matchMood(summary))) return true;
+    if (state.moves.length >= 50 && playEndScene("E13B", "think")) return true;
+  }
+  return false;
 }
 
 function openRecord(id) {
@@ -3058,10 +4640,50 @@ function openRecord(id) {
     state.affinity.replayRewardCount += 1;
     addAffinity(1);
   }
-  state.replay = { record: rec, step: rec.totalMoves, suggestion: null, evalInfo: null, busy: false, error: null };
+  const seenReplay = petEvents.markReplayOpen(rec.id);
+  clearSpeech();
+  state.replay = {
+    record: rec,
+    step: rec.totalMoves,
+    suggestion: null,
+    evalInfo: null,
+    busy: false,
+    error: null,
+    g15AnalyzeSteps: {},
+    g15LastInputAt: 0,
+    g15DragMoves: 0,
+    g15DragStartAt: 0,
+    leftFinal: false,
+  };
   state.page = "replay";
   state.petMenuOpen = false;
   render();
+  let replayScenePlayed = false;
+  let mark = petEvents.getReplayMark(rec.id);
+  if (!mark?.g12b && seenReplay) {
+    mark && petEvents.saveReplayMark(rec.id, { g12b: true });
+    if (scene("G12B", "idle", { turnId: `g12b-${Date.now()}` })) replayScenePlayed = true;
+  }
+  if (!mark?.g13 && !replayScenePlayed) {
+    const all = state.records;
+    const firstRec = all[all.length - 1];
+    const longest = all.reduce((best, r) => (!best || r.totalMoves > best.totalMoves ? r : best), null);
+    const decisive = all.filter((r) => r.winner !== 0);
+    const shortest = decisive.length ? decisive.reduce((best, r) => (r.totalMoves < best.totalMoves ? r : best), decisive[0]) : null;
+    let g13Key = null;
+    if (firstRec && firstRec.id === rec.id) g13Key = "G13A";
+    else if (longest && longest.id === rec.id && all.length > 1) g13Key = "G13B";
+    else if (shortest && shortest.id === rec.id && decisive.length > 1) g13Key = "G13C";
+    if (g13Key) {
+      petEvents.saveReplayMark(rec.id, { g13: true });
+      if (scene(g13Key, "idle", { turnId: `g13-${Date.now()}` })) replayScenePlayed = true;
+    }
+  }
+  mark = petEvents.getReplayMark(rec.id);
+  if (!mark?.g14a && mark?.hadReversal && !replayScenePlayed) {
+    petEvents.saveReplayMark(rec.id, { g14a: true });
+    if (scene("G14A", "think", { turnId: `g14a-${Date.now()}` })) replayScenePlayed = true;
+  }
   const replayLines = rec.mode === "ai" && rec.winner === rec.humanPlayer
     ? [
         "哼，专门翻出赢我的这盘来回味是吧！那我也顺便研究一下当时哪步走漏了～",
@@ -3079,7 +4701,22 @@ function openRecord(id) {
           "认真复盘的好习惯值得表扬！右键可以让我帮你分析每一步哦～",
           "翻旧账时间到！让我带你找找当时在哪步走歪的～",
         ];
-  speak(pickFresh(replayLines), "idle", 4200);
+  if (!replayScenePlayed) speak(pickFresh(replayLines), "idle", 4200);
+}
+
+function petReplayStepScene(rp) {
+  if (!rp || !rp.record) return;
+  const total = rp.record.totalMoves;
+  if (rp.step < total) rp.leftFinal = true;
+  const mark = petEvents.getReplayMark(rp.record.id);
+  if (rp.step === total && rp.leftFinal && !rp.g15cDone) {
+    if (scene("G15C", "idle", { turnId: `g15c-${rp.record.id}` })) rp.g15cDone = true;
+  }
+  if (mark && mark.reversalStep != null && rp.step === mark.reversalStep && !mark.g14b && rp.evalInfo) {
+    if (scene("G14B", "think", { turnId: `g14b-${rp.record.id}` })) {
+      petEvents.saveReplayMark(rp.record.id, { g14b: true });
+    }
+  }
 }
 
 async function analyzeReplay() {
@@ -3088,32 +4725,50 @@ async function analyzeReplay() {
   rp.error = null;
   scheduleThinkMood();
   render();
-  const activeMoves = state.moves;
-  const prefix = rp.record.moves.slice(0, rp.step);
+  const step = rp.step;
+  const prefix = rp.record.moves.slice(0, step);
   const player = rp.step % 2 === 0 ? 1 : 2;
   try {
-    await call("reset", { humanPlayer: player });
-    if (prefix.length) await call("rebuild", { moves: prefix });
-    const res = await call("analyze", { player });
+    const res = await call("analyze_replay", { player, moves: prefix });
+    if (state.replay !== rp || rp.step !== step) return;
     clearThinkMood();
     const ev = evalFromAnalyze(res, player);
     rp.evalInfo = ev;
     rp.suggestion = ev.move;
-    speak(pickFresh([
+    clearSpeech();
+    speakResult(pickFresh([
       `复盘来看，这手走 ${ev.coord} 才是最优解哦～`,
       `当时要是下在 ${ev.coord}，局势可能就完全不一样啦！`,
       `小鲸帮你算好了：这步推荐 ${ev.coord}，记下来下次别漏咯～`,
     ]), "smug", 4200);
+    const stepCount = ((rp.g15AnalyzeSteps || {})[step] || 0) + 1;
+    rp.g15AnalyzeSteps = { ...(rp.g15AnalyzeSteps || {}), [step]: stepCount };
+    const hadErr = Boolean(state.sceneGame?.analysisError);
+    if (!hadErr && stepCount >= 3 && !rp.g15aDone) {
+      setTimeout(() => {
+        if (state.replay === rp && rp.step === step && rp.g15AnalyzeSteps[step] === stepCount && !rp.busy) {
+          if (scene("G15A", "think", { turnId: `g15a-${rp.record.id}-${step}-${stepCount}` })) rp.g15aDone = true;
+        }
+      }, 4400);
+    }
+    petReplayStepScene(rp);
+    if (hadErr && state.sceneGame) {
+      state.sceneGame.analysisError = false;
+      setTimeout(() => {
+        if (state.replay === rp && rp.step === step && rp.g15AnalyzeSteps[step] === stepCount && !rp.busy) scene("G20", "idle", { turnId: `g20r-${rp.record.id}-${step}` });
+      }, 4400);
+    }
   } catch (err) {
+    if (state.replay !== rp || rp.step !== step) return;
     rp.error = String(err);
+    if (state.sceneGame) state.sceneGame.analysisError = true;
   } finally {
-    try {
-      await call("reset", { humanPlayer: state.human });
-      if (activeMoves.length) await call("rebuild", { moves: activeMoves });
-    } catch (_) {}
     rp.busy = false;
-    setPetMood("idle");
-    render();
+    if (state.replay === rp) {
+      clearThinkMood();
+      setPetMood("idle");
+      render();
+    }
   }
 }
 
@@ -3269,6 +4924,7 @@ function drawStone(ctx, x, y, r, player, moveNum, showLastDot) {
 }
 
 window.addEventListener("resize", () => {
+  syncBoardSize();
   if (state.page === "game") paintBoard(state.moves, state.suggestion, state.showNumbers);
   else if (state.page === "replay" && state.replay) {
     paintBoard(state.replay.record.moves.slice(0, state.replay.step), state.replay.suggestion, true);

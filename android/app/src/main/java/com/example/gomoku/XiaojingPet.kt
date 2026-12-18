@@ -38,18 +38,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sign
 
 @Composable
 internal fun XiaojingPet(
     state: PetState, visible: Boolean, pending: PetRequest?, expanded: Boolean,
-    onOpen: () -> Unit, busy: Boolean, onPoke: () -> Unit, onShake: () -> Unit, onRespond: (Boolean) -> Unit,
+    onOpen: () -> Unit, busy: Boolean, onPoke: (Boolean) -> Unit, onShake: () -> Unit,
+    onDragEnd: (PetDrop) -> Unit, onRespond: (Boolean) -> Unit,
 ) {
     val density = LocalDensity.current
     val poke by rememberUpdatedState(onPoke)
     val shake by rememberUpdatedState(onShake)
+    val dropEnd by rememberUpdatedState(onDragEnd)
     val open by rememberUpdatedState(onOpen)
     var savedX by rememberSaveable { mutableFloatStateOf(1f) }
     var savedY by rememberSaveable { mutableFloatStateOf(.58f) }
@@ -58,6 +62,16 @@ internal fun XiaojingPet(
     var dizzy by remember { mutableStateOf(false) }
     val angle = remember { Animatable(0f) }
     val bounce = remember { Animatable(1f) }
+    val dizzyTransition = rememberInfiniteTransition(label = "dizzyWobble")
+    val dizzyPhase by dizzyTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "dizzyPhase",
+    )
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(state.bounce) {
@@ -96,6 +110,7 @@ internal fun XiaojingPet(
         val y = top + savedY * travelY
         val left = x < travelX / 2
         val peek = !dragging && dock != 0 && !expanded && pending == null && state.mood == PetMood.IDLE
+        val peekNow by rememberUpdatedState(peek)
         val sprite = when {
             dizzy || state.mood == PetMood.DIZZY -> R.drawable.whale_dizzy
             peek -> R.drawable.whale_peek
@@ -130,13 +145,16 @@ internal fun XiaojingPet(
             }
         }
 
+        val isDizzy = !dragging && (dizzy || state.mood == PetMood.DIZZY)
+        val wobble = if (isDizzy) -cos(dizzyPhase * (2f * PI.toFloat())) else 0f
+        val wobbleX = with(density) { wobble * 2.dp.toPx() }
         Box(Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }.size(petWidth, petHeight)) {
             Image(
                 painterResource(sprite), contentDescription = "小鲸",
                 alignment = if (peek) Alignment.CenterEnd else Alignment.BottomCenter,
                 modifier = Modifier.fillMaxSize()
                     .semantics {
-                        onClick("戳小鲸") { poke(); true }
+                        onClick("戳小鲸") { poke(peekNow); true }
                         onLongClick("小鲸 AI 辅助") { open(); true }
                     }
                     .pointerInput(travelX, travelY) {
@@ -145,6 +163,7 @@ internal fun XiaojingPet(
                         val dockDistance = 32.dp.toPx()
                         awaitEachGesture {
                             val down = awaitFirstDown()
+                            val hold = PetHold(down.uptimeMillis, viewConfiguration.longPressTimeoutMillis)
                             var startX = if (dock == -1) 0f else if (dock == 1) travelX else savedX * travelX
                             var startY = savedY * travelY
                             var direction = 0f
@@ -153,7 +172,8 @@ internal fun XiaojingPet(
                             try {
                                 while (true) {
                                     val event = if (dragging || longPress) awaitPointerEvent() else {
-                                        withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) { awaitPointerEvent() }
+                                        val remaining = hold.remaining(android.os.SystemClock.uptimeMillis())
+                                        if (remaining <= 0L) null else withTimeoutOrNull(remaining) { awaitPointerEvent() }
                                     }
                                     if (event == null) {
                                         longPress = true
@@ -161,9 +181,13 @@ internal fun XiaojingPet(
                                         continue
                                     }
                                     val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!dragging && !longPress && hold.remaining(change.uptimeMillis) == 0L) {
+                                        longPress = true
+                                        open()
+                                    }
                                     if (!change.pressed) {
                                         change.consume()
-                                        if (!dragging && !longPress) poke()
+                                        if (!dragging && !longPress) poke(peekNow)
                                         break
                                     }
                                     if (longPress) continue
@@ -193,16 +217,28 @@ internal fun XiaojingPet(
                                         startX >= travelX - dockDistance -> 1
                                         else -> 0
                                     }
-                                    if (dizzy) shake()
+                                    val finalDock = dock
+                                    val wasDizzy = dizzy
+                                    val finalX = when (finalDock) {
+                                        -1 -> 0f
+                                        1 -> travelX
+                                        else -> savedX * travelX
+                                    }
+                                    val finalY = top + savedY * travelY
+                                    val pw = with(density) { petWidth.toPx() }
+                                    val ph = with(density) { petHeight.toPx() }
+                                    if (wasDizzy) shake()
                                     dragging = false
                                     dizzy = false
                                     scope.launch { angle.animateTo(0f, spring(dampingRatio = .45f)) }
+                                    dropEnd(PetDrop(finalX, finalY, pw, ph, finalDock, wasDizzy))
                                 }
                             }
                         }
                     }
                     .graphicsLayer {
-                        rotationZ = if (peek) 0f else angle.value
+                        rotationZ = if (peek) 0f else angle.value + wobble * 4.5f
+                        translationX = wobbleX
                         scaleX = (if (peek && dock == -1) -1 else 1) * bounce.value
                         scaleY = 2f - bounce.value
                     },
@@ -325,18 +361,20 @@ private fun ThinkBubble(modifier: Modifier = Modifier) {
 @Composable
 internal fun AssistDialog(
     pet: PetState, suggestion: Move?, evaluation: PositionEvaluation?, canAnalyze: Boolean, busy: Boolean,
-    canAccept: Boolean, gamePage: Boolean, dismiss: () -> Unit, analyze: () -> Unit, accept: () -> Unit,
+    canAccept: Boolean, gamePage: Boolean, allowBoardTouches: Boolean = false,
+    dismiss: () -> Unit, analyze: () -> Unit, accept: () -> Unit,
 ) {
     val backdropInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.14f))
-            .clickable(interactionSource = backdropInteraction, indication = null, onClick = dismiss)
-            .safeDrawingPadding()
-            .padding(horizontal = 14.dp, vertical = 54.dp)
-    ) {
+    val container = Modifier
+        .fillMaxSize()
+        .background(Color.Black.copy(alpha = 0.14f))
+        .safeDrawingPadding()
+        .padding(horizontal = 14.dp, vertical = 54.dp)
+    val backdrop = if (allowBoardTouches) container else container.clickable(
+        interactionSource = backdropInteraction, indication = null, onClick = dismiss,
+    )
+    Box(backdrop) {
         Surface(
             Modifier
                 .align(Alignment.TopEnd)

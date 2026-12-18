@@ -3,6 +3,7 @@
 #include "pattern/pattern.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cstdlib>
 #include <stdexcept>
@@ -87,6 +88,155 @@ const PatternAnalyzer& default_pattern() {
 
 } // namespace
 
+namespace {
+// Encode each ray in base 3: empty, friendly, blocked (including the edge).
+struct PromotionTable {
+    struct Masks { unsigned char four{}, three{}, double_four{}; };
+    std::array<Masks,6561> entries{};
+    std::array<std::array<std::array<unsigned char,8>,4>,Search::cell_count> rays{};
+    std::array<std::array<Search::Bits,2>,4> starts{};
+    static constexpr int delta(int j) { return j < 4 ? j-4 : j-3; }
+
+    PromotionTable() {
+        for (int q=0; q<Search::cell_count; ++q) for (int a=0; a<4; ++a) {
+            const auto [dr,dc] = axes[a];
+            auto offset = [&](int k) {
+                const int r=q/SIZE+k*dr, c=q%SIZE+k*dc;
+                return inside(r,c) ? r*SIZE+c : Search::cell_count;
+            };
+            for (int j=0; j<8; ++j) rays[q][a][j]=static_cast<unsigned char>(offset(delta(j)));
+            for (int d : {2,3}) if (offset(4+d)<Search::cell_count) starts[a][d-2].set(q);
+        }
+        Board line{};
+        constexpr int mid = SIZE/2;
+        line[mid][mid]=BLACK;
+        for (int code=0; code<static_cast<int>(entries.size()); ++code) {
+            int v=code;
+            for (int j=0; j<8; ++j,v/=3) line[mid][mid+delta(j)]=v%3;
+            auto& m=entries[code];
+            for (int j=0; j<8; ++j) {
+                auto& cell=line[mid][mid+delta(j)];
+                if (cell!=EMPTY) continue;
+                const Placed stone(cell,BLACK);
+                const int level=default_pattern().direction_level_scan(line,mid,mid,BLACK,0,1);
+                const auto bit=static_cast<unsigned char>(1u<<j);
+                if (level==2) m.four |= bit;
+                if (level==3) m.three |= bit;
+                if (level==DIR_DOUBLE_FOUR) m.double_four |= bit;
+            }
+        }
+    }
+};
+} // namespace
+
+Search::Promotions Search::promotions(int player, bool only44) const {
+    static const PromotionTable table;
+    Promotions result{};
+    const auto& own=position_[player-1];
+    const auto& other=position_[2-player];
+    const Bits active=immediate_attacks(player);
+    // P changes exactly one axis through Q. Reuse the other three directions.
+    auto check = [&](int q,int a,int old) {
+        const auto& line=table.rays[q][a];
+        int code=0;
+        for (int j=7;j>=0;--j) {
+            const int i=line[j];
+            code=code*3 + (i==cell_count || other[i] ? 2 : int(own[i]));
+        }
+        const auto m=table.entries[code];
+        unsigned mask=m.four | m.double_four | (only44 ? 0 : m.three);
+        while (mask) {
+            const int j=std::countr_zero(mask);
+            mask &= mask-1;
+            auto levels=direction_levels(player,q);
+            levels[a]=(m.four & (1u<<j)) ? 2 : (m.three & (1u<<j)) ? 3 : DIR_DOUBLE_FOUR;
+            const int grade=classify_levels(levels);
+            if (grade>=old) continue;
+            // P and Q determine a unique axis. A second hit on P means
+            // a distinct Q; use it for move ordering only.
+            if (!only44 && (grade==3 || grade==4) &&
+                (result.p43[line[j]] || result.p33[line[j]]))
+                result.multiple.set(line[j]);
+            if (grade==2) result.p44.set(line[j]);
+            if (!only44 && grade==3) result.p43.set(line[j]);
+            if (!only44 && grade==4) result.p33.set(line[j]);
+        }
+    };
+    for (int q=0;q<cell_count;++q) if (active[q]) {
+        const int old=subclass(player,q/SIZE,q%SIZE);
+        if (old<=2) continue;
+        for (int a=0;a<4;++a) check(q,a,old);
+    }
+    // With no initial three or four, both P and Q must belong to both
+    // five-cell windows. The only double fours are X.XXX.X and XX.XX.XX.
+    const Bits empty=~(own|other);
+    for (int a=0;a<4;++a) for (int d : {2,3}) {
+        const int step=axes[a].first*SIZE+axes[a].second;
+        Bits starts=table.starts[a][d-2] & own & (own>>((4+d)*step));
+        if (starts.none()) continue;
+        starts &= (empty>>((d-1)*step)) & (empty>>(5*step));
+        if (d==3) starts &= (own>>step) & (own>>(6*step));
+        if (starts.none()) continue;
+        for (int i=0;i<cell_count;++i) if (starts[i]) {
+            int gaps=0, stones=0;
+            for (int k=d;k<=4;++k) {
+                gaps+=empty[i+k*step];
+                stones+=own[i+k*step];
+            }
+            if (gaps!=2 || stones!=3-d) continue;
+            for (int k=d;k<=4;++k) {
+                const int q=i+k*step;
+                if (empty[q] && !active[q]) check(q,a,subclass(player,q/SIZE,q%SIZE));
+            }
+        }
+    }
+    return result;
+}
+
+// A counter chain can supply stones for either of the two fours at Q.
+// Use its union only as an upper bound. Forced replies and move order
+// are verified by the ordinary MIN/MAX recursion, never by this filter.
+bool Search::can_support_p44(int player, const Bits& additions, const Bits& blocks) const {
+    const auto& own=position_[player-1];
+    const auto& enemy=position_[2-player];
+    const Bits free=~(own|enemy);
+    for (int p=0;p<cell_count;++p) if (blocks[p] && free[p]) {
+        Bits possible=own|additions;
+        possible.set(p);
+        // Q and an exit must be empty in the window where P makes a four.
+        Bits seen;
+        for (const auto& axis : source_windows()[p]) {
+            const auto& group=axis[0];
+            for (int n=0;n<group.count;++n) {
+                const auto& w=group.windows[n].inside;
+                if ((w & enemy).any() || (w & possible).count()<2 || (w & free).count()<2) continue;
+                const Bits candidates=w & free & ~seen;
+                seen |= candidates;
+                if (candidates.none()) continue;
+                for (int q=0;q<cell_count;++q) if (candidates[q]) {
+                    Bits exits;
+                    bool supported=false;
+                    for (const auto& line : source_windows()[q]) {
+                        const auto& windows=line[0];
+                        for (int j=0;j<windows.count;++j) {
+                            const auto& cells=windows.windows[j].inside;
+                            if ((cells & enemy).any() || (cells & possible).count()<3) continue;
+                            auto gaps=cells & free;
+                            gaps.reset(p);
+                            if (gaps.none()) continue;
+                            const auto required=cells & ~possible;
+                            exits |= required.any() ? required : gaps;
+                            supported |= (cells & additions).any();
+                            if (supported && exits.count()>=2) return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 Search::Search() : Search(default_pattern()) {}
 
 Search::Search(const PatternAnalyzer& pattern) : pattern_(&pattern) {
@@ -139,6 +289,12 @@ void Search::write_grade(int player, int index, int grade, Journal* journal) {
     if (old < NO_SUBCLASS) --counts_[p][old];
     if (grade < NO_SUBCLASS) ++counts_[p][grade];
     if (ordinary_grade(old) != ordinary_grade(grade)) ordinary_[p].set(index, ordinary_grade(grade));
+    if (has_four_grade(old) != has_four_grade(grade)) fours_[p].set(index, has_four_grade(grade));
+    const auto three = [](int g) { return g == 4 || (g >= 9 && g <= 12); };
+    if (three(old) != three(grade)) vct_threes_[p].set(index, three(grade));
+    // 活四和双四有多个成五出口，四三只有一个。
+    const auto fork = [](int g) { return g == 1 || g == 2; };
+    if (fork(old) != fork(grade)) forks_[p].set(index, fork(grade));
     const int from = tactical_slot(old), to = tactical_slot(grade);
     if (from == to) return;
     if (from != -1) tactical_[p][from].reset(index);
@@ -185,11 +341,20 @@ void Search::on_move(Board& board, int r, int c, int player, Journal* journal, b
             journal->active = active_; // all potentially throwing copies precede state writes
             journal->gears = gears_;
             journal->position = position_;
+            journal->delta = delta_;
             journal->mismatches = mismatches_;
             journal->owner = this;
         }
     }
 
+    // The exact position key is also the version handle. Journal::position
+    // restores it in O(1), including multi-move journals.
+    if (threat_graph && threat_graph.use_count()==1) advance_tactical_version(index,player);
+    const int opponent = 3-player;
+    const auto old_fours = four_bits(opponent);
+    const auto old_forks = fork_bits(opponent);
+    const auto old_threes = vct_three_bits(opponent);
+    const auto old_fives = tactical_bits(opponent,Tactical::Five);
     update_symmetry(board, r, c, player);
     position_[player-1].set(index);
     update_proximity(r, c, player, journal);
@@ -214,6 +379,11 @@ void Search::on_move(Board& board, int r, int c, int player, Journal* journal, b
         }
     }
     record_gear_threats(board, player);
+    // Removing a counter or a compulsory block may reactivate a remote attack.
+    delta_ = {index,player, ((old_fours & ~four_bits(opponent)) |
+                            (old_forks & ~fork_bits(opponent)) |
+                            (old_threes & ~vct_three_bits(opponent)) |
+                            (old_fives & ~tactical_bits(opponent,Tactical::Five))).any()};
 }
 
 void Search::restore(Journal& journal) noexcept {
@@ -228,6 +398,7 @@ void Search::restore(Journal& journal) noexcept {
     }
     for (const auto& item : journal.proximities) proximity_[item.p-1][item.i] = item.old;
     position_ = journal.position;
+    delta_ = journal.delta;
     mismatches_ = journal.mismatches;
     gears_ = journal.gears;
     active_.swap(journal.active);
@@ -267,9 +438,13 @@ Search::ScopedMove Search::simulate(Board& board, int r, int c, int player) {
 void Search::rebuild_all(const Board& board) {
     Board probe = board;
     position_ = position_key(board);
+    delta_ = {};
     mismatches_ = {};
     counts_ = {};
     ordinary_ = {};
+    fours_ = {};
+    vct_threes_ = {};
+    forks_ = {};
     tactical_ = {};
     for (auto& state : states_) for (auto& row : state) row.fill(NO_SUBCLASS);
     for (int i = 0; i < cell_count; ++i) {
@@ -302,6 +477,74 @@ void Search::rebuild_all(const Board& board) {
     }
     gears_ = {DEFAULT_GEAR, DEFAULT_GEAR, 0, 0};
     active_ = {gear_threats(board, BLACK), gear_threats(board, WHITE)};
+}
+
+// 中心尚为空。穿过中心的五格窗中，另四格恰有三枚己子和一个出口。
+Search::Bits Search::fork_blocks(int player, int center) const noexcept {
+    const auto& own = position_[player-1];
+    const auto& other = position_[2-player];
+    Bits result;
+    result.set(center);
+    for (const auto& axis : source_windows()[center]) {
+        const auto& group = axis[0];
+        for (int n=0; n<group.count; ++n) {
+            const auto& window = group.windows[n].inside;
+            if ((window & other).none() && (window & own).count() == 3)
+                result |= window & ~own;
+        }
+    }
+    return result;
+}
+
+// 每个两端开放的四格窗独立检查支撑组，避免不同窗口的公共子集为空。
+Search::ThreeSupports Search::three_supports(int player, int center) const noexcept {
+    ThreeSupports result;
+    const auto& own = position_[player-1];
+    const auto& other = position_[2-player];
+    const auto occupied = own | other;
+    for (const auto& axis : source_windows()[center]) {
+        const auto& group = axis[1];
+        for (int n=0;n<group.count;++n) {
+            const auto& w = group.windows[n];
+            const Bits support = w.inside & own;
+            if (support.count()==2 && (w.inside & other).none() && (w.ends & occupied).none())
+                result.groups[result.count++] = support;
+        }
+    }
+    return result;
+}
+
+Search::Bits Search::derived_threes(int player, int attack, int block) const noexcept {
+    const auto& own = position_[player-1];
+    const auto& other = position_[2-player];
+    Bits occupied = own | other;
+    occupied.set(block);
+    Bits out;
+    // 四格窗隐含攻子，另需一枚己子和两个空位，两端须在堵四后仍开放。
+    for (const auto& axis : source_windows()[attack]) {
+        const auto& group = axis[1];
+        for (int n=0; n<group.count; ++n) {
+            const auto& w = group.windows[n];
+            if (w.inside[block] || (w.ends & occupied).any() || (w.inside & other).any()) continue;
+            if ((w.inside & own).count()==1) out |= w.inside & ~own;
+        }
+    }
+    return out;
+}
+
+Search::Bits Search::derived_fours(int player, int attack, int block) const noexcept {
+    const auto& own = position_[player - 1];
+    const auto& other = position_[2 - player];
+    Bits out;
+    // 攻点由窗口中心隐含，排除已被唯一应手封住的窗口。
+    for (const auto& axis : source_windows()[attack]) {
+        const auto& group = axis[0];
+        for (int n = 0; n < group.count; ++n) {
+            const auto& mask = group.windows[n].inside;
+            if (!mask[block] && (mask & other).none() && (mask & own).count() == 2) out |= mask & ~own;
+        }
+    }
+    return out;
 }
 
 Search::Bits Search::source_mask(int player, int index, int axis, int level) const noexcept {
@@ -498,6 +741,47 @@ Search::GearThreats Search::gear_threats(const Board& board, int player) const {
         events.insert(threat);
     }
     return events;
+}
+
+Search::TacticalThreatLines Search::tactical_threat_lines(const Board& board, int player) const {
+    TacticalThreatLines result;
+    // 只统计引擎战术候选覆盖的原始复合威胁。每个方向的独立支撑线单独计数，
+    // 因而四三、双四、双三会拆成两条线；普通潜力型不进入专项统计。
+    for (const auto& [r, c] : gear_candidate_points(board, player)) {
+        const int grade = subclass(player, r, c);
+        if (grade > 4 || (grade == 3 && d34_is_defensible(board, r, c, player))) continue;
+        const auto& levels = direction_levels(player, index_of(r, c));
+        for (int axis = 0; axis < 4; ++axis) {
+            const int level = levels[axis];
+            std::string_view parent;
+            bool four = false;
+            std::size_t expected = 0;
+            if (level == 0) {
+                parent = "FIVE";
+                four = true;
+                expected = 4;
+            } else if (level == 1) {
+                parent = "LIVE4";
+                expected = 3;
+            } else if (level == 2 || level == DIR_DOUBLE_FOUR) {
+                parent = "SLEEP4";
+                expected = 3;
+            } else if (level == 3) {
+                parent = "LIVE3";
+                expected = 2;
+            } else {
+                continue;
+            }
+            const auto lines = gear_line_support(board, r, c, player, axis, parent);
+            for (auto stones : lines) {
+                std::sort(stones.begin(), stones.end());
+                stones.erase(std::unique(stones.begin(), stones.end()), stones.end());
+                if (stones.size() == expected)
+                    result[{axis, four, std::move(stones)}].set(index_of(r, c));
+            }
+        }
+    }
+    return result;
 }
 
 void Search::advance_gear_progress(int player, int points) noexcept {

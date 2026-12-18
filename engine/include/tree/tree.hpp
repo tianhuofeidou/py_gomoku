@@ -259,6 +259,8 @@ struct PosCaches {
 };
 
 struct TreeNode {
+    // Only the temporary analysis tree borrows nodes. Never mutate the source.
+    std::shared_ptr<const TreeNode> assist_source;
     PosKey board;
     std::unordered_map<MoveKey, std::shared_ptr<TreeNode>, MoveKeyHash> children;
     std::shared_ptr<PosCaches> pos = std::make_shared<PosCaches>();
@@ -322,6 +324,8 @@ struct LeafEvalStatus {
 };
 
 struct CacheStats {
+    std::size_t proof_cutoffs = 0;
+    std::size_t discovery_nodes = 0;
     std::size_t tactical_hits = 0;
     std::size_t tactical_misses = 0;
     std::size_t candidate_hits = 0;
@@ -416,6 +420,8 @@ private:
 class DeepSearch {
 public:
     explicit DeepSearch(Search& search);
+    void borrow_for_assist(const DeepSearch& live, const Board& board);
+    std::optional<Ranked> inherited_win(const Board& board, int player) const;
     ~DeepSearch();
     DeepSearch(const DeepSearch&) = delete;
     DeepSearch& operator=(const DeepSearch&) = delete;
@@ -507,6 +513,7 @@ public:
     void end_competition_turn();
     CompetitionGuard competition_turn(double started, double seconds);
     void set_root_vcf(std::optional<RootVcf> proof);
+    void set_root_relief(std::optional<PosKey> key, int player, VcfPlan plan);
 
     Search& search() noexcept { return search_; }
     const Search& search() const noexcept { return search_; }
@@ -606,7 +613,10 @@ public:
     void prepare_extension_step(StepContext& context, Board& board, int player,
                                 double temperature, bool tactical,
                                 const std::array<int, 3>& previous);
-    void finish_extension_step(StepContext& context, Board& board, int player);
+    void finish_extension_step(StepContext& context, Board& board, int player,
+                               bool already_won = false);
+    void store_proven_move(const TreeNodePtr& node, int winner, int main_player);
+    std::vector<Ranked> proven_rows(int player, const WeightedPoints& points);
     void save_extension_state(const TreeNodePtr& node, const StepContext& context);
     void update_frontier(const TreeNodePtr& node,
                          std::optional<double> score = std::nullopt,
@@ -687,9 +697,17 @@ public:
 
 private:
     Search& search_;
+    std::shared_ptr<const TreeNode> assist_root_;
+    void import_assist_children(const TreeNodePtr& node, int player);
+    // Per root pass, shared by both colors. Never charge read-only hits.
+    int tactical_work_left_ = 0;
+    int discovery_left_ = 0;
     // 当前分支剩余的冲四前缀，不写入同盘共享候选。
     VcfPlan forced_line_;
     VcfPlan available_lines_;
+    VcfPlan root_relief_;
+    std::optional<PosKey> root_relief_key_;
+    int root_relief_player_ = 0;
     struct LineScope {
         DeepSearch& owner;
         VcfPlan forced, available;

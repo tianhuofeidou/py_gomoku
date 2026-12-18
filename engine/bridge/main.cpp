@@ -3,11 +3,33 @@
 #include "bridge.hpp"
 
 #include <iostream>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <string>
 
 int main() {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<std::function<std::string()>> pending;
+    bool done = false;
+    // Keep reading control requests during a search. The worker alone writes
+    // stdout, so existing clients still see exactly one reply per line, FIFO.
+    std::thread worker([&] {
+        for (;;) {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return done || !pending.empty(); });
+            if (pending.empty()) return;
+            auto task = std::move(pending.front());
+            pending.pop_front();
+            lock.unlock();
+            changed.notify_one();
+            std::cout << task() << '\n' << std::flush;
+        }
+    });
     std::string line;
     while (std::getline(std::cin, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -19,10 +41,18 @@ int main() {
             }
         }
         if (blank) continue;
-        const std::string response = gomoku::handle_json(line);
-        std::cout << response << '\n';
-        std::cout.flush();
-        if (!std::cout) return 1;
+        auto task = gomoku::prepare_request(line);
+        std::unique_lock lock(mutex);
+        changed.wait(lock, [&] { return pending.size() < 128; });
+        pending.push_back(std::move(task));
+        lock.unlock();
+        changed.notify_one();
     }
-    return 0;
+    {
+        std::lock_guard lock(mutex);
+        done = true;
+    }
+    changed.notify_one();
+    worker.join();
+    return std::cout ? 0 : 1;
 }

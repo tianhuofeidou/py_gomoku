@@ -5,6 +5,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.roundToInt
 
 /**
@@ -28,6 +30,9 @@ object NativeBridge {
     private val LOSS_TYPES = listOf("活四", "冲四", "跳四", "双活三", "其他")
 
     private val lock = Any()
+    private val sessionGate = ReentrantLock()
+    private val sessionChanged = sessionGate.newCondition()
+    private val pendingCancels = mutableMapOf<String, Int>()
 
     init {
         System.loadLibrary("gomoku_native")
@@ -161,9 +166,12 @@ object NativeBridge {
             tempScale = tempScale,
         )
 
-    fun analyze(forbiddenRootMove: Pair<Int, Int>?, tempScale: Double = 1.0): JSONObject = synchronized(lock) {
-        requireInitialized()
-        analyze(SESSION, aiPlayer(), forbiddenRootMove, tempScale)
+    fun analyze(forbiddenRootMove: Pair<Int, Int>?, tempScale: Double = 1.0): JSONObject {
+        val player = synchronized(lock) {
+            requireInitialized()
+            aiPlayer()
+        }
+        return analyze(SESSION, player, forbiddenRootMove, tempScale)
     }
 
     fun analyze(
@@ -177,8 +185,40 @@ object NativeBridge {
         forbiddenRootMove?.let { (r, c) -> put("forbidden_root_move", JSONArray().put(r).put(c)) }
     }
 
-    fun request(session: String, op: String, fields: JSONObject.() -> Unit = {}): JSONObject =
-        synchronized(lock) { callNative(JSONObject().put("op", op).put("session", session).apply(fields)) }
+    fun request(session: String, op: String, fields: JSONObject.() -> Unit = {}): JSONObject {
+        val payload = JSONObject().put("op", op).put("session", session).apply(fields)
+        return when (op) {
+            "analyze" -> executeAnalyze(session, payload)
+            "cancel" -> cancel(session)
+            else -> JSONObject(nativeHandleJson(payload.toString()))
+        }
+    }
+
+    fun cancel(session: String): JSONObject {
+        sessionGate.withLock { pendingCancels[session] = (pendingCancels[session] ?: 0) + 1 }
+        return try {
+            JSONObject(nativeHandleJson(JSONObject().put("op", "cancel").put("session", session).toString()))
+        } finally {
+            sessionGate.withLock {
+                val left = (pendingCancels[session] ?: 1) - 1
+                if (left <= 0) pendingCancels.remove(session) else pendingCancels[session] = left
+                sessionChanged.signalAll()
+            }
+        }
+    }
+
+    private fun executeAnalyze(session: String, payload: JSONObject): JSONObject {
+        sessionGate.withLock {
+            while ((pendingCancels[session] ?: 0) > 0) {
+                sessionChanged.awaitUninterruptibly()
+            }
+        }
+        return try {
+            JSONObject(nativeHandleJson(payload.toString()))
+        } finally {
+            sessionGate.withLock { sessionChanged.signalAll() }
+        }
+    }
 
     fun undo(session: String, humanPlayer: Int, by: String): JSONObject = request(session, "undo") {
         put("human", humanPlayer)
@@ -304,6 +344,13 @@ object NativeBridge {
     }
 
     fun close() {
+        for (session in listOf(SESSION, "android-main", "android-replay")) {
+            try {
+                cancel(session)
+            } catch (_: Exception) {
+                // 退出时尽力唤醒同会话分析，随后仍执行 close。
+            }
+        }
         synchronized(lock) {
             try {
                 for (session in listOf(SESSION, "android-main", "android-replay")) {

@@ -27,6 +27,107 @@ Board empty_board() {
     return board;
 }
 
+void test_assist_frontier_is_private(PatternAnalyzer& pattern) {
+    auto state = make_search(pattern);
+    Board board{};
+    board[7][7] = BLACK;
+    state->rebuild_all(board);
+    DeepSearch live(*state);
+    auto root = live.new_tree_node(DeepSearch::position_key(board));
+    live.tree_root = root;
+    root->main_player = BLACK;
+    root->mover = BLACK;
+    root->edges = std::vector<Edge>{{7,8,WHITE,100,0,1}};
+    const MoveKey key{7,8,WHITE};
+    Board after = board;
+    after[7][8] = WHITE;
+    auto leaf = live.new_tree_node(DeepSearch::position_key(after));
+    root->children.emplace(key, leaf);
+    leaf->mover = WHITE;
+    leaf->main_player = BLACK;
+    leaf->frontier.emplace();
+    leaf->frontier->player = BLACK;
+    leaf->frontier->before_move = true;
+    leaf->frontier->path_weight = 1;
+    leaf->frontier->temperature = -1;
+    leaf->frontier->score = 98765;
+    leaf->move_result = MoveResult{98765,0,0,0,1,true};
+    const auto old_edges = *root->edges;
+    const auto old_result = leaf->move_result;
+    const Board original = board;
+    for (double weight : {1.0,0.01}) {
+        leaf->frontier->path_weight = weight;
+        auto shadow_state = std::make_unique<Search>(*state);
+        DeepSearch hint(*shadow_state);
+        hint.borrow_for_assist(live,board);
+        assert(!hint.inherited_win(board,WHITE));
+        const auto rows = hint.rank_candidates(board,{{{7,8},100}},WHITE,false);
+        assert(rows.size()==1 && std::abs(rows[0].score)<98765);
+        assert(hint.cache_stats.frontier_resumes==1);
+        assert(hint.tree_root!=root && hint.tree_root->pos!=root->pos);
+        const auto branch = hint.tree_root->children.at(key);
+        assert(branch!=leaf && branch->pos!=leaf->pos && branch->main_player==WHITE);
+        assert(live.tree_root==root && *root->edges==old_edges && root->children.at(key)==leaf);
+        assert(leaf->move_result==old_result && leaf->main_player==BLACK && !leaf->edges);
+        assert(leaf->frontier->score==98765 && leaf->frontier->temperature==-1);
+        assert(leaf->frontier->path_weight==weight && leaf->frontier->before_move);
+        assert(leaf->pos->values.empty() && root->pos->tactical.empty() && board==original);
+    }
+}
+
+void test_proof_cutoffs(PatternAnalyzer& pattern) {
+    for (int side : {BLACK,WHITE}) {
+        const int other=3-side;
+        auto s=make_search(pattern);
+        DeepSearch deep(*s);
+        Board board{};
+        for (int i : {173,145,128,126,114}) board[i/SIZE][i%SIZE]=side;
+        for (int i : {157,143,141,115,112}) board[i/SIZE][i%SIZE]=other;
+        s->rebuild_all(board);
+        const auto before=board;
+        const auto key=s->position_bits();
+        const Point j9{8,9};
+        // Each reply to J9 gives the turn back to a certified winner.
+        // Seed the three actual reply boards, not a certificate for J9.
+        {
+            auto g=s->simulate(board,8,9,side);
+            for (int i : {125,127,130}) {
+                auto reply=s->simulate(board,i/SIZE,i%SIZE,other);
+                vct_search(*s,board,side,4096,1000);
+                auto proof=tactical_proof(*s,side);
+                assert(proof && proof->winner==side && proof->move);
+                auto stale=deep.new_tree_node(DeepSearch::position_key(board));
+                stale->mover=other;
+                stale->move_result=MoveResult{0,0,0,0,1,true};
+                stale->continued_epoch=deep.tree_epoch;
+                stale->edges=std::vector<Edge>{{0,0,side,100,0,1}};
+                stale->pending_edges=*stale->edges;
+                std::vector<BranchStep> path{{8,9,side,100},{i/SIZE,i%SIZE,other,100}};
+                std::vector<StepContext> contexts;
+                auto result=deep.continue_cached_move(board,stale,side,path,contexts,0,1);
+                assert(result && result->complete && result->state==DeepSearch::STATE_LOSE);
+                assert(result->score==DeepSearch::WIN_SCORE && stale->pending_edges.empty());
+                assert(!stale->edges && !stale->frontier);
+                auto root=deep.rank_candidates(board,{{*proof->move,100}},side);
+                assert(root.size()==1 && root.front().state==DeepSearch::STATE_WIN);
+                assert(!deep.cache_stats.discovery_nodes && deep.cache_stats.proof_cutoffs==1);
+            }
+        }
+        assert(!tactical_proof(*s,side));
+        auto rows=deep.rank_candidates(board,{{j9,100}},side);
+        assert(rows.size()==1 && rows.front().state==DeepSearch::STATE_WIN);
+        const auto attack=deep.tree_root->children.at({8,9,side});
+        assert(attack->move_result && attack->move_result->complete);
+        assert(attack->children.size()==3);
+        for (auto& [edge,reply] : attack->children) {
+            assert(reply->move_result && reply->move_result->complete);
+            assert(reply->move_result->state==DeepSearch::STATE_LOSE);
+            assert(reply->terminal==side && !reply->edges);
+        }
+        assert(board==before && s->position_bits()==key);
+    }
+}
+
 void test_five_states() {
     using D = DeepSearch;
     assert(D::merge_child_states({}) == D::STATE_NONE);
@@ -420,6 +521,8 @@ std::vector<Ranked> competition_pending_rows(Search& search, int state,
 int main() {
     PatternAnalyzer pattern;
     auto search = make_search(pattern);
+    test_assist_frontier_is_private(pattern);
+    test_proof_cutoffs(pattern);
     test_five_states();
     test_candidate_result_and_sort();
     test_temperature_and_pruning(*search);

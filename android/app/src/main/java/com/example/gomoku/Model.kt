@@ -10,6 +10,7 @@ data class GameUiState(
     val started: Boolean = false,
     val winner: Int? = null,
     val busy: Boolean = false,
+    val analyzing: Boolean = false,
     val thinkingSeconds: Int = 0,
     val dizzyHolding: Boolean = false,
     val error: String? = null,
@@ -31,6 +32,7 @@ data class GameRecord(
     val humanPlayer: Int,
     val winner: Int,
     val moves: List<Move>,
+    val reversalPly: Int? = null,
 )
 
 data class RecentGame(val result: String?, val moves: Int, val at: Long, val humanPlayer: Int)
@@ -75,6 +77,7 @@ data class GamePreferences(
     val showPet: Boolean = true,
     val banter: Boolean = true,
     val proactive: Boolean = true,
+    val memoryEnabled: Boolean = true,
 )
 
 data class PositionEvaluation(
@@ -89,6 +92,9 @@ data class PositionEvaluation(
     val hasOtherNonLosingCandidate: Boolean,
     val noAlternative: Boolean,
     val openingSource: String = "",
+    val rankedMoves: List<ScoredMove> = emptyList(),
+    val rawTopScore: Double? = null,
+    val rankingComplete: Boolean = true,
 ) {
     val summary: String get() = when {
         !hasValidScore -> "—"

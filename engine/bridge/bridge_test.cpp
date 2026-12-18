@@ -193,6 +193,53 @@ void test_illegal_moves() {
     CHECK(rejected.find("moves") && rejected.at("moves").items().empty());
 }
 
+// One end of the four on row 8 is blocked. After the forced I8 the
+// attacker can make an open four on row 5. Exercise a real reroot, not
+// a synthetic loss label, for each colour of the player asking for help.
+void test_assist_inherits_winning_reply() {
+    for (int attacker : {1, 2}) {
+        const std::string sid = "assist-line-" + std::to_string(attacker);
+        CHECK(ok_of(call(make_request("reset", sid))));
+        auto play = [&](int r, int c, int side) {
+            Json req = make_request("move", sid);
+            req["r"] = r;
+            req["c"] = c;
+            req["player"] = side;
+            CHECK(ok_of(call(req)));
+        };
+        if (attacker == 2) play(14, 14, 1);
+        const int defender = 3 - attacker;
+        const int fillers[][2] = {{7,3},{0,0},{2,12},{12,1},{1,9},{13,6}};
+        for (int i=0; i<7; ++i) {
+            play(i<4 ? 7 : 4, 4+i%4, attacker);
+            if (i<6) play(fillers[i][0],fillers[i][1],defender);
+        }
+        auto losing = call(make_request("analyze", sid));
+        CHECK(ok_of(losing) && bool_member(losing, "all_candidates_checked"));
+        CHECK(int_member(losing.at("move"),"r")==7 && int_member(losing.at("move"),"c")==8);
+        CHECK(losing.at("ranked").items().size()==1);
+        for (const auto& row : losing.at("ranked").items()) CHECK(int_member(row,"state")==-1);
+        play(7, 8, defender);
+
+        auto hint = make_request("analyze", sid);
+        hint["purpose"] = std::string("assist");
+        auto result = call(hint);
+        CHECK(ok_of(result) && bool_member(result,"inherited_win"));
+        CHECK(result.at("ranked").items().size()==1);
+        for (const auto& row : result.at("ranked").items()) CHECK(int_member(row,"state")==1);
+        CHECK(int_member(result.at("leaf_eval_stats"),"total")==0);
+        CHECK(call(hint).dump()==result.dump());
+        const int r = int_member(result.at("move"),"r");
+        const int c = int_member(result.at("move"),"c");
+        CHECK(r==4 && (c==3 || c==7));
+        play(r,c,attacker);
+        const auto next = call(hint);
+        CHECK(ok_of(next) && int_member(next,"current")==defender);
+        CHECK(int_member(next,"moveCount")==int_member(result,"moveCount")+1);
+        CHECK(ok_of(call(make_request("close", sid))));
+    }
+}
+
 void test_analyze_lifecycle() {
     const std::string sid = "bridge-analyze";
     call(make_request("reset", sid));
@@ -478,6 +525,31 @@ void test_rebuild() {
     CHECK(!ok_of(call(extra)));
 }
 
+void test_analysis_generation() {
+    const std::string id = "generation";
+    CHECK(ok_of(call(make_request("reset", id))));
+    auto hint = make_request("analyze", id);
+    hint["purpose"] = std::string("assist");
+    CHECK(int_member(call(hint), "human") == 1);
+    auto undo = make_request("undo", id);
+    undo["human"] = 2;
+    CHECK(int_member(call(undo), "human") == 2);
+    auto changed = call(hint);
+    CHECK(int_member(changed, "human") == 2 && int_member(changed, "ai") == 1);
+    auto old = gomoku::prepare_request(hint.dump());
+    CHECK(ok_of(call(make_request("cancel", "different"))));
+    CHECK(ok_of(Json::parse(old())));
+    auto pending = gomoku::prepare_request(hint.dump());
+    auto reset = gomoku::prepare_request(make_request("reset", id).dump());
+    auto interrupted = Json::parse(pending());
+    CHECK(!ok_of(interrupted) && bool_member(interrupted, "cancelled"));
+    CHECK(ok_of(Json::parse(reset())));
+    auto next = gomoku::prepare_request(hint.dump());
+    CHECK(ok_of(call(make_request("cancel", id))));
+    CHECK(bool_member(Json::parse(next()), "cancelled"));
+    CHECK(ok_of(call(hint)));
+}
+
 void test_malformed_and_close_default() {
     const Json parse_error = call_raw("not a json object");
     CHECK(!ok_of(parse_error));
@@ -514,10 +586,12 @@ int main() {
     test_legal_moves_winner_and_undo();
     test_illegal_moves();
     test_analyze_lifecycle();
+    test_assist_inherits_winning_reply();
     test_direct_five_five_state();
     test_opening_source();
     test_session_isolation_and_close();
     test_rebuild();
+    test_analysis_generation();
     test_malformed_and_close_default();
     if (g_failures != 0) {
         std::cerr << g_failures << " bridge test(s) failed\n";

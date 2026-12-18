@@ -9,7 +9,7 @@
 namespace gomoku {
 namespace {
 
-LeafEvalStats g_stats;
+thread_local LeafEvalStats g_stats;
 constexpr double kWinScore = 1000.0;
 constexpr double kKillWin = 920.0;
 constexpr double kKillStrong = 850.0;

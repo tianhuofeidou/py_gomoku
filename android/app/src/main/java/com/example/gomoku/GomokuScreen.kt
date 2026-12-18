@@ -12,8 +12,14 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.gomoku.theme.GomokuTheme
 import java.text.SimpleDateFormat
@@ -30,18 +36,43 @@ fun GomokuApp(model: GomokuViewModel = viewModel()) {
     val pet by model.pet.collectAsState()
     var page by rememberSaveable { mutableStateOf("game") }
     var assist by rememberSaveable { mutableStateOf(false) }
+    var boardRect by remember { mutableStateOf<Rect?>(null) }
     val review = replay
     val stats = remember(records) { records.gameStats() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> model.setForeground(true)
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> model.setForeground(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            model.setForeground(false)
+        }
+    }
+
+    fun closeAssistPanel() {
+        if (assist) {
+            assist = false
+            model.closeAssist()
+        }
+    }
 
     fun navigate(destination: String) {
+        closeAssistPanel()
         model.closeReplay()
-        assist = false
         page = destination
+        if (destination == "records") model.openRecordsPage()
     }
 
     BackHandler(assist || review != null || page != "game") {
         when {
-            assist -> assist = false
+            assist -> closeAssistPanel()
             review != null -> navigate("records")
             else -> navigate("game")
         }
@@ -71,7 +102,10 @@ fun GomokuApp(model: GomokuViewModel = viewModel()) {
                             }
                             else -> {
                                 TopBar("棋逢小鲸", { navigate("records") }, "记忆", { navigate("settings") }, "设置")
-                                GameContent(game, stats, pet, prefs, model)
+                                GameContent(game, stats, pet, prefs, model, onBoardBounds = { boardRect = it }) { r, c ->
+                                    closeAssistPanel()
+                                    model.place(r, c)
+                                }
                             }
                         }
                     }
@@ -79,8 +113,38 @@ fun GomokuApp(model: GomokuViewModel = viewModel()) {
                 if ((page == "game" || review != null) && (prefs.showPet || (review == null && pet.pending != null))) {
                     XiaojingPet(
                         state = pet, visible = prefs.showPet, pending = pet.pending.takeIf { review == null },
-                        expanded = assist, onOpen = { assist = true; model.openAssist() },
-                        busy = game.busy, onPoke = model::poke, onShake = model::shake, onRespond = model::respond,
+                        expanded = assist,
+                        onOpen = { if (!assist) { assist = true; model.openAssist() } },
+                        busy = game.busy,
+                        onPoke = { peek -> model.poke(peek) },
+                        onShake = model::shake,
+                        onDragEnd = { drop ->
+                            val rect = boardRect
+                            var coveredCenter = false
+                            var coveredWinLine = false
+                            if (rect != null && rect.width > 0f && page == "game" && review == null) {
+                                val w = rect.width
+                                val outer = if (prefs.showCoords) w * 0.045f else 0f
+                                val inner = w - outer * 2f
+                                val cell = inner / 15f
+                                val pad = outer + cell / 2f
+                                val cx = rect.left + pad + 7f * cell
+                                val cy = rect.top + pad + 7f * cell
+                                coveredCenter = cx in drop.left..(drop.left + drop.width) &&
+                                    cy in drop.top..(drop.top + drop.height)
+                                val line = winningLineCells(game.moves, game.winner ?: 0)
+                                if (line.isNotEmpty()) {
+                                    coveredWinLine = line.any { (r, c) ->
+                                        val x = rect.left + pad + c * cell
+                                        val y = rect.top + pad + r * cell
+                                        x in drop.left..(drop.left + drop.width) &&
+                                            y in drop.top..(drop.top + drop.height)
+                                    }
+                                }
+                            }
+                            model.petDragEnd(drop, coveredCenter, coveredWinLine)
+                        },
+                        onRespond = model::respond,
                     )
                 }
             }
@@ -91,9 +155,10 @@ fun GomokuApp(model: GomokuViewModel = viewModel()) {
                     evaluation = if (review != null) review.evaluation else game.evaluation,
                     canAnalyze = !busy && (review != null || model.canPlay()),
                     busy = busy, canAccept = review == null && game.suggestion != null && model.canPlay(),
-                    gamePage = review == null, dismiss = { assist = false },
+                    gamePage = review == null, allowBoardTouches = review == null && game.analyzing,
+                    dismiss = { closeAssistPanel() },
                     analyze = { if (review != null) model.analyzeReplay() else model.analyze() },
-                    accept = { model.acceptSuggestion(); assist = false },
+                    accept = { model.acceptSuggestion(); closeAssistPanel() },
                 )
             }
         }
@@ -141,6 +206,7 @@ private fun side(player: Int) = if (player == 1) "黑" else "白"
 @Composable
 private fun ColumnScope.GameContent(
     game: GameUiState, stats: GameStats, pet: PetState, preferences: GamePreferences, model: GomokuViewModel,
+    onBoardBounds: (Rect) -> Unit, onBoardTap: (Int, Int) -> Unit,
 ) {
     val active = model.canPlay() && game.moves.isNotEmpty()
     val status = when {
@@ -156,7 +222,11 @@ private fun ColumnScope.GameContent(
         game.busy -> {
             if (game.dizzyHolding) "小鲸被你甩晕了，缓神中…"
             else {
-                val base = if (game.mode == "ai" && game.current != game.human) "小鲸正在思考…" else "处理中…"
+                val base = when {
+                    game.analyzing -> "小鲸正在分析…"
+                    game.mode == "ai" && game.current != game.human -> "小鲸正在思考…"
+                    else -> "处理中…"
+                }
                 if (game.thinkingSeconds >= XiaojingRules.THINK_TIMER_THRESHOLD_SEC) "$base (${game.thinkingSeconds}s)" else base
             }
         }
@@ -182,8 +252,9 @@ private fun ColumnScope.GameContent(
     }
     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f).padding(vertical = 10.dp), contentAlignment = Alignment.Center) {
         BoardCanvas(
-            game.board, game.moves, game.suggestion, model.canPlay() || !game.started || game.winner != null, preferences.dark, model::place,
-            Modifier.size(minOf(maxWidth, maxHeight)), showNumbers = preferences.showNumbers,
+            game.board, game.moves, game.suggestion, model.canBoardInput(), preferences.dark, onBoardTap,
+            Modifier.size(minOf(maxWidth, maxHeight)).onGloballyPositioned { onBoardBounds(it.boundsInRoot()) },
+            showNumbers = preferences.showNumbers,
             boardTheme = preferences.boardTheme, showCoords = preferences.showCoords,
         )
     }
@@ -262,8 +333,30 @@ private fun SettingsContent(game: GameUiState, prefs: GamePreferences, model: Go
             }
         }
         WarmCard(Modifier.fillMaxWidth()) {
+            Text("对弈记忆", fontWeight = FontWeight.Bold)
+            Choice("允许小鲸记住我的棋风", "关闭", "开启", prefs.memoryEnabled) { value ->
+                model.setMemoryEnabled(value)
+            }
+            Text(
+                "小鲸会在本机记住人机对弈中的表现，调整前 10 手的选择和认输时机。清除记忆会保留好感度和历史棋谱。",
+                color = MaterialTheme.colorScheme.secondary,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        WarmCard(Modifier.fillMaxWidth()) {
             Text("数据管理", fontWeight = FontWeight.Bold)
             Text("清空类操作需要二次确认，操作不可撤销。", color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.bodySmall)
+            DangerRow(
+                label = "清除对弈记忆",
+                confirming = confirmAction == "memory",
+                onRequest = { confirmAction = "memory" },
+                onCancel = { confirmAction = null },
+                onConfirm = {
+                    model.clearHiddenMemory()
+                    confirmAction = null
+                    notice = "已清除对弈记忆，不影响好感度与棋谱"
+                },
+            )
             DangerRow(
                 label = "清空对局记录与战绩",
                 confirming = confirmAction == "records",

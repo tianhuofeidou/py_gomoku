@@ -3,6 +3,7 @@
 #include "utils/utils.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -10,6 +11,21 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+
+namespace gomoku::book_data {
+struct PackedMove {
+    std::uint32_t offset;
+    std::uint8_t black_count, white_count, player, r, c;
+};
+struct PackedFront {
+    PackedMove move;
+    FrontKind kind;
+    std::optional<int> score;
+    const char* score_kind;
+    const char* view;
+    const char* source;
+};
+}  // namespace gomoku::book_data
 
 #if !__has_include("book/book_data.inc")
 #error "engine/data/book/book_data.inc is missing; run engine/tools/generate_book_data.py before building"
@@ -83,10 +99,44 @@ int python_mod(int value, int divisor) {
     return remainder;
 }
 
-MoveMap index_records(const std::vector<OpeningRecord>& records) {
+// 数组中每行的黑子和白子连续存放。默认建索引时逐行解码，避免常驻两套记录。
+OpeningRecord unpack(const book_data::PackedMove& row) {
+    const auto size = book_data::kStones.size();
+    if (row.offset > size || static_cast<std::size_t>(row.black_count + row.white_count) > size - row.offset) {
+        throw std::invalid_argument("invalid packed opening range");
+    }
+    const auto first = book_data::kStones.begin() + row.offset;
+    const auto split = first + row.black_count;
+    return {row.player, {first, split}, {split, split + row.white_count}, row.r, row.c};
+}
+
+FrontRecord unpack(const book_data::PackedFront& row) {
+    auto move = unpack(row.move);
+    auto text = [](const char* s) -> std::optional<std::string> {
+        if (s) return std::string(s);
+        return std::nullopt;
+    };
+    return {move.player, std::move(move.black), std::move(move.white), move.r, move.c,
+            row.kind, row.score, text(row.score_kind), text(row.view), row.source};
+}
+
+// 自定义开局库已是原格式，复用同一套校验和索引逻辑。
+const OpeningRecord& unpack(const OpeningRecord& row) { return row; }
+const FrontRecord& unpack(const FrontRecord& row) { return row; }
+
+template<class Rows>
+auto unpack_all(const Rows& rows) {
+    std::vector<decltype(unpack(rows.front()))> result;
+    result.reserve(rows.size());
+    for (const auto& row : rows) result.push_back(unpack(row));
+    return result;
+}
+
+MoveMap index_records(const auto& records) {
     MoveMap moves;
     moves.reserve(records.size() * 2 + 1);
-    for (const auto& record : records) {
+    for (const auto& raw : records) {
+        const auto& record = unpack(raw);
         if (record.player != BLACK && record.player != WHITE) {
             throw std::invalid_argument("invalid opening record");
         }
@@ -109,10 +159,11 @@ MoveMap index_records(const std::vector<OpeningRecord>& records) {
     return moves;
 }
 
-FrontMap index_front_rows(const std::vector<FrontRecord>& rows) {
+FrontMap index_front_rows(const auto& rows) {
     FrontMap data;
     data.reserve(rows.size() * 2 + 1);
-    for (const auto& row : rows) {
+    for (const auto& raw : rows) {
+        const auto& row = unpack(raw);
         if (row.player != BLACK && row.player != WHITE) {
             throw std::invalid_argument("invalid front player");
         }
@@ -293,19 +344,23 @@ bool front_takeover_eligible(const Board& board, const int player) noexcept {
 }
 
 const std::vector<OpeningRecord>& packaged_opening_records() noexcept {
-    return book_data::kOpeningRecords;
+    static const auto rows = unpack_all(book_data::kOpeningRecords);
+    return rows;
 }
 
 const std::vector<OpeningRecord>& packaged_opening_alternatives() noexcept {
-    return book_data::kOpeningAlternatives;
+    static const auto rows = unpack_all(book_data::kOpeningAlternatives);
+    return rows;
 }
 
 const std::vector<OpeningRecord>& packaged_study_candidates() noexcept {
-    return book_data::kStudyCandidates;
+    static const auto rows = unpack_all(book_data::kStudyCandidates);
+    return rows;
 }
 
 const std::vector<FrontRecord>& packaged_front_records() noexcept {
-    return book_data::kFrontRecords;
+    static const auto rows = unpack_all(book_data::kFrontRecords);
+    return rows;
 }
 
 const BookProvenance& packaged_book_provenance() noexcept {
@@ -414,12 +469,12 @@ struct OpeningBook::Impl {
 
 OpeningBook::OpeningBook() {
     auto data = std::make_shared<Impl>();
-    data->moves = index_records(packaged_opening_records());
-    data->candidates = index_records(packaged_study_candidates());
+    data->moves = index_records(book_data::kOpeningRecords);
+    data->candidates = index_records(book_data::kStudyCandidates);
     validate_study_candidates(data->candidates);
-    data->alternatives = index_records(packaged_opening_alternatives());
+    data->alternatives = index_records(book_data::kOpeningAlternatives);
     validate_alternatives(data->moves, data->alternatives);
-    data->front = index_front_rows(packaged_front_records());
+    data->front = index_front_rows(book_data::kFrontRecords);
     data->max_stones = compute_max_stones(data->moves, data->candidates);
     data->front_provenance = packaged_front_provenance();
     impl_ = std::move(data);
