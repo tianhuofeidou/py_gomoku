@@ -109,7 +109,8 @@ internal fun XiaojingPet(
         val x = if (dock == -1) 0f else if (dock == 1) travelX else savedX * travelX
         val y = top + savedY * travelY
         val left = x < travelX / 2
-        val peek = !dragging && dock != 0 && !expanded && pending == null && state.mood == PetMood.IDLE
+        val thinking by rememberUpdatedState(busy || state.mood == PetMood.THINK)
+        val peek = !thinking && !dragging && dock != 0 && !expanded && pending == null && state.mood == PetMood.IDLE
         val peekNow by rememberUpdatedState(peek)
         val sprite = when {
             dizzy || state.mood == PetMood.DIZZY -> R.drawable.whale_dizzy
@@ -212,11 +213,7 @@ internal fun XiaojingPet(
                                 }
                             } finally {
                                 if (dragging) {
-                                    dock = when {
-                                        startX <= dockDistance -> -1
-                                        startX >= travelX - dockDistance -> 1
-                                        else -> 0
-                                    }
+                                    dock = petDropDock(startX, travelX, dockDistance, thinking)
                                     val finalDock = dock
                                     val wasDizzy = dizzy
                                     val finalX = when (finalDock) {

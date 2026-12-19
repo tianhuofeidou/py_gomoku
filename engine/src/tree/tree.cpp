@@ -1,5 +1,5 @@
-#include "tree/tree.hpp"
 #include "engine/cancellation.hpp"
+#include "tree/tree.hpp"
 
 #include "leaf/leaf.hpp"
 #include "ordinary/ordinary.hpp"
@@ -430,7 +430,6 @@ double DeepSearch::monotonic_now() {
 }
 
 void DeepSearch::clear_search_cache() {
-    assist_root_.reset();
     reuse_active = false;
     tree_root.reset();
     tree_signature.reset();
@@ -676,7 +675,7 @@ std::optional<ColdKey> DeepSearch::cold_result_key(
     const Board& board, int player, int opp, int main_player, double temperature,
     double path_weight, int depth, int tactical_count,
     const std::array<int, 3>& extension) const {
-    if (forced_line_ || !cold_results_.has_value()) return std::nullopt;
+    if (!cold_results_.has_value()) return std::nullopt;
     if (root_pass_.has_value() && root_pass_->mode != "full") return std::nullopt;
     ColdKey key{};
     key.board = position_key(board);
@@ -777,7 +776,6 @@ bool DeepSearch::temperature_exhausted(Board& board, int turn, double temperatur
                                        std::optional<int> depth) {
     if (temperature > 0.0) return false;
     auto [reason, points] = tactical_result(board, turn);
-    if (reason == "my-vct-proof") return false;
     if ((reason == "opp-vcf" || reason == "opp-d33") && points.empty()) return false;
     if (reason == "my-five" || reason == "my-vcf-proof") return false;
     if (extension_limit_reached(extension_count)) return true;
@@ -839,20 +837,7 @@ void DeepSearch::prepare_extension_step(StepContext& context, Board& board, int 
     }
 }
 
-void DeepSearch::finish_extension_step(StepContext& context, Board& board, int player,
-                                       bool already_won) {
-    // A turn-specific certificate closes this branch before discovery
-    // consumes the shared budget or extension bookkeeping runs.
-    if (already_won || tactical_proof(search_,3-player)) return;
-    // All main-tree moves (including resumed edges) pass here. Tactical
-    // verification uses Search::simulate directly and cannot re-enter this.
-    const int allowance=std::min({discovery_left_,tactical_work_left_,32});
-    if (allowance>0) {
-        const auto update=discover_tactical_proofs(search_,board,allowance,2);
-        cache_stats.discovery_nodes+=update.nodes;
-        discovery_left_-=update.nodes;
-        tactical_work_left_-=update.nodes;
-    }
+void DeepSearch::finish_extension_step(StepContext& context, Board& board, int player) {
     if (!context.extension_before.has_value()) return;
     auto before = std::move(*context.extension_before);
     context.extension_before.reset();
@@ -906,92 +891,38 @@ StepContext DeepSearch::make_ctx(Board& board, int player, int main_player, doub
 std::pair<std::string, WeightedPoints> DeepSearch::tactical_result(Board& board,
                                                                     int player) {
     available_lines_.reset();
-    auto winning_move = [&]() -> std::optional<Point> {
-        if (auto proof = tactical_proof(search_,player)) return proof->move;
-        return {};
-    };
-    if (auto move = winning_move())
-        return {"my-vct-proof", {{*move,100.0}}};
     if (forced_line_) {
         WeightedPoints moves;
         for (const auto& entry : forced_line_->moves) moves.emplace_back(entry.first, 100.0);
         return {"vcf-prefix", std::move(moves)};
     }
     TreeNodePtr node = position_node(board);
-    // 前缀只沿选中的路径执行。普通局面缓存同时恢复候选和对应的证明树。
-    if (root_relief_ && root_relief_player_ == player &&
-        root_relief_key_ == position_key(board)) {
-        available_lines_ = root_relief_;
-    }
-    auto with_relief = [&](std::pair<std::string, WeightedPoints> result) {
-        if (available_lines_) {
-            for (const auto& [move, next] : available_lines_->moves) {
-                if (!contains_point(result.second, move.first, move.second))
-                    result.second.emplace_back(move, 100.0);
-            }
-        }
-        if (result.first=="opp-vcf" || result.first=="opp-d33") {
-            for (const auto& line : tactical_reliefs(search_,player)) {
-                if (!contains_point(result.second,line.move.first,line.move.second))
-                    result.second.emplace_back(line.move,100.0);
-            }
-        }
-        return result;
-    };
-    // A cached candidate list can outlive a suspended proof search.
-    // Reuse the list and spend only the current turn's remaining allowance.
-    auto finish = [&](std::pair<std::string,WeightedPoints> result) {
-        if (node && node != tree_root && tactical_work_left_ > 0 &&
-            (result.first == "opp-vcf" || result.first == "opp-d33") &&
-            !result.second.empty() && !tactical_proof(search_,player) &&
-            (result.first=="opp-d33" || search_.immediate_attacks(player).any() ||
-             search_.promotions(player).all().any())) {
-            const int allowance = std::min(tactical_work_left_,64);
-            const auto start=std::chrono::steady_clock::now();
-            const auto repair=refresh_tactical_proofs(search_,board,player,allowance,4);
-            const int spent=int(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now()-start).count());
-            int used=repair.nodes;
-            if (!repair.repaired && used<allowance && spent<4)
-                used+=vct_search(search_,board,player,allowance-used,4-spent).nodes;
-            tactical_work_left_-=used;
-            if (auto move = winning_move()) {
-                available_lines_.reset();
-                return std::pair<std::string,WeightedPoints>{"my-vct-proof", {{*move,100.0}}};
-            }
-        }
-        return with_relief(std::move(result));
-    };
     if (node != nullptr) {
         auto it = node->pos->tactical.find(player);
         if (it != node->pos->tactical.end()) {
-            ++cache_stats.tactical_hits;
-            const auto line = node->pos->relief.find(player);
-            if (!available_lines_ && line != node->pos->relief.end())
+            if (auto line = node->pos->relief.find(player); line != node->pos->relief.end())
                 available_lines_ = line->second;
-            return finish(it->second);
+            ++cache_stats.tactical_hits;
+            return {it->second.first, it->second.second};
         }
     }
-    std::pair<std::string, WeightedPoints> result;
-    FourChains chains;
-    VcfPlan local;
-    if (root_vcf_ && player == root_vcf_->player && root_vcf_->key == position_key(board)) {
-        result = {"my-vcf-proof", {{root_vcf_->point, 100.0}}};
+    std::string reason;
+    WeightedPoints points;
+    const PosKey key = position_key(board);
+    if (root_vcf_.has_value() && player == root_vcf_->player && key == root_vcf_->key) {
+        reason = "my-vcf-proof";
+        points.push_back({root_vcf_->point, 100.0});
     } else {
-        result = gomoku::tactical_candidates(search_, board, player, false, &local, &chains);
-        if (!available_lines_) available_lines_ = local;
+        auto result = gomoku::tactical_candidates(search_, board, player, false, &available_lines_);
+        reason = std::move(result.first);
+        points = std::move(result.second);
     }
-    // Cache recovered candidates before adding any path-specific prefix.
-    // Re-reading this position must not repeat the same defense check.
-    if (node && node != tree_root)
-        recover_defenses(search_,board,player,result.first,result.second);
-    if (node != nullptr && (chains.complete || chains.state == VcfState::Win)) {
+    if (node != nullptr) {
         ++cache_stats.tactical_misses;
-        if (local) node->pos->relief[player] = local;
-        else node->pos->relief.erase(player);
-        node->pos->tactical[player] = result;
+        node->pos->tactical[player] = {reason, points};
+        if (available_lines_) node->pos->relief[player] = available_lines_;
     }
-    return finish(std::move(result));
+    return {reason, points};
 }
 
 std::vector<Candidate> DeepSearch::ordered_candidates(Board& board, int player,
@@ -1322,8 +1253,6 @@ void DeepSearch::save_tree_result(const TreeNodePtr& node, const ResultKey& key,
                                   const RecursiveResult& result) {
     if (!node) return;
     const int main_player = key.main_player;
-    if (node->terminal && node->move_result && node->move_result->complete &&
-        state_forced(node->move_result->state)) return;
     if (node->edges.has_value() && !node->edges->empty()) {
         aggregate_cached_move(node, main_player);
     } else if (!(node->frontier.has_value()
@@ -1335,63 +1264,6 @@ void DeepSearch::save_tree_result(const TreeNodePtr& node, const ResultKey& key,
         node->results[key] = result;
         node->last_result = result;
     }
-}
-
-// Only a closed certificate or a five may supersede unfinished edges.
-// Keep child objects for real-move reuse, but detach stale aggregation inputs.
-void DeepSearch::store_proven_move(const TreeNodePtr& node, int winner, int main_player) {
-    ++cache_stats.proof_cutoffs;
-    if (!node) return;
-    node->edges.reset();
-    node->pending_edges.clear();
-    node->batch_moves.clear();
-    node->frontier.reset();
-    node->resume_source.reset();
-    node->resume_values.clear();
-    node->resume_blocked=false;
-    node->resume_blocked_key.reset();
-    node->results.clear();
-    node->last_result.reset();
-    node->terminal=winner;
-    const bool win=winner==main_player;
-    store_cached_move(node,win ? WIN_SCORE : -WIN_SCORE,
-                      winner==node->mover ? STATE_WIN : STATE_LOSE,
-                      int(win),int(!win),1,main_player);
-}
-
-std::vector<Ranked> DeepSearch::proven_rows(int player, const WeightedPoints& points) {
-    std::vector<Ranked> rows;
-    auto proof=tactical_proof(search_,player);
-    if (!proof) return rows;
-    const bool won=proof->winner==player;
-    if (won && (!proof->move || !contains_point(points, proof->move->first, proof->move->second))) {
-        // A restricted root may admit another certified start on this board.
-        const auto wins = tactical_wins(search_, player);
-        const auto allowed = std::find_if(wins.begin(), wins.end(), [&](const auto& win) {
-            return win.winner == player && win.move &&
-                   contains_point(points, win.move->first, win.move->second);
-        });
-        if (allowed == wins.end()) return rows;
-        proof = *allowed;
-    }
-    for (const auto& [move,weight] : points) {
-        if (won && proof->move!=move) continue;  // respect restricted roots
-        rows.push_back(candidate_result(move.first,move.second,0.0,won ? STATE_WIN : STATE_LOSE));
-        if (won) break;
-    }
-    if (!rows.empty()) {
-        reset_leaf_eval_stats();
-        cache_stats={};
-        ++cache_stats.proof_cutoffs;
-        last_temperature_kind="hard_terminal";
-        RootContributionReport report{};
-        report.total=rows.front().score;
-        report.complete=report.root_leaf=true;
-        report.leaf_count=1;
-        report.reason="hard_state";
-        root_contribution_report=report;
-    }
-    return rows;
 }
 
 bool DeepSearch::store_cached_move(const TreeNodePtr& node, double score, int state,
@@ -1753,72 +1625,6 @@ double DeepSearch::resume_temperature(const TreeNodePtr& node, int player,
 // Branch caching / batches
 // ===========================================================================
 
-void DeepSearch::borrow_for_assist(const DeepSearch& live, const Board& board) {
-    const auto& root = live.tree_root;
-    if (live.tree_signature && *live.tree_signature != reuse_signature()) return;
-    if (!root || root->board != position_key(board) || !root->edges ||
-        (root->gear_context && *root->gear_context != gear_context_impl(search_))) return;
-    assist_root_ = root;
-    tree_epoch = live.tree_epoch + 1;
-}
-
-// A loss label alone cannot name the winning reply. Require the actual
-// child and its completed mover-relative result, on the exact live board.
-std::optional<Ranked> DeepSearch::inherited_win(const Board& board, int player) const {
-    if (!assist_root_ || assist_root_->board != position_key(board)) return {};
-    for (const auto& edge : *assist_root_->edges) {
-        if (edge.player != player || board[edge.r][edge.c] != EMPTY) continue;
-        const auto it = assist_root_->children.find(move_key(edge));
-        if (it == assist_root_->children.end() || !it->second) continue;
-        const auto& child = *it->second;
-        if (child.mover == player && child.move_result && child.move_result->complete
-            && child.move_result->state == STATE_WIN) {
-            auto after = board;
-            after[edge.r][edge.c] = player;
-            if (child.board != position_key(after)) continue;
-            return candidate_result(edge.r, edge.c, WIN_SCORE, STATE_WIN);
-        }
-    }
-    return {};
-}
-
-// Materialize only the next layer on demand. No mutable position caches,
-// scoring results, batch cursors or path maps are shared with the live tree.
-void DeepSearch::import_assist_children(const TreeNodePtr& node, int player) {
-    auto source = std::move(node->assist_source);
-    if (!source || !node->edges) return;
-    for (const auto& edge : *node->edges) {
-        const auto key = move_key(edge);
-        auto it = source->children.find(key);
-        if (it == source->children.end() || !it->second) continue;
-        const auto& src = *it->second;
-        if (src.mover != edge.player) continue;
-        auto child = new_tree_node(src.board);
-        child->mover = src.mover;
-        child->main_player = player;
-        child->gear_context = src.gear_context;
-        child->tactical_count = src.tactical_count;
-        child->extension_state = src.extension_state;
-        child->selection_reason = src.selection_reason;
-        child->branch_temperature = src.branch_temperature;
-        if (src.move_result && src.move_result->complete && state_forced(src.move_result->state)) {
-            const int state = src.move_result->state;
-            const double score = hard_score(state, src.mover, player, 0);
-            child->move_result = MoveResult{score,state,int(score>0),int(score<0),1,true};
-        } else if (src.edges && !src.edges->empty()) {
-            child->edges = src.edges;
-            child->assist_source = it->second;
-        } else if (src.frontier && !src.frontier->terminal) {
-            child->frontier = src.frontier;
-            child->frontier->player = player;
-            child->frontier->before_move = src.mover != player;
-            child->frontier->score.reset();
-            child->frontier->state = STATE_NONE;
-        } else continue;
-        node->children.emplace(key, std::move(child));
-    }
-}
-
 void DeepSearch::activate_tactical_batch(const TreeNodePtr& node) {
     if (!node || node->batch_epoch == tree_epoch) return;
     const std::vector<Edge> edges = node->edges.has_value() ? *node->edges
@@ -2046,12 +1852,6 @@ RecursiveResult DeepSearch::recursive(
     std::vector<BranchStep>& branch, std::vector<StepContext>& ctx_branch,
     std::unordered_map<PathKey, RecursiveResult, PathKeyHash>& cache,
     bool trace, int indent, double path_w) {
-    if (auto proof = tactical_proof(search_,player)) {
-        const bool won = proof->winner == player;
-        if (!branch.empty()) store_proven_move(remember_position(board,branch),proof->winner,main_player);
-        return {proof->winner == main_player ? WIN_SCORE : -WIN_SCORE, won ? STATE_WIN : STATE_LOSE,
-                int(won),int(!won),1,won ? STATE_WIN : STATE_LOSE,{}};
-    }
     TreeNodePtr node = remember_position(board, branch);
     int tactical_count = tactical_count_of(ctx_branch, node.get());
     if (node) node->tactical_count = tactical_count;
@@ -2158,14 +1958,6 @@ RecursiveResult DeepSearch::recursive_impl(
     if (entry_node) entry_node->frontier.reset();
     std::vector<Candidate> cands = candidate_points(board, player, 5,
                                                     static_cast<int>(branch.size()));
-    // A miss at entry may have become a proof during candidate repair.
-    if (auto proof=tactical_proof(search_,player)) {
-        const bool won=proof->winner==player;
-        store_proven_move(entry_node,proof->winner,main_player);
-        return {proof->winner==main_player ? WIN_SCORE : -WIN_SCORE,
-                won ? STATE_WIN : STATE_LOSE,int(won),int(!won),1,
-                won ? STATE_WIN : STATE_LOSE,{}};
-    }
     if (cands.empty()) {
         const auto score = no_defense_leaf(board, entry_node, branch, ctx_branch,
                                            main_player, player, temp, path_w);
@@ -2196,7 +1988,7 @@ RecursiveResult DeepSearch::recursive_impl(
     std::vector<int> cand_wins;
     std::vector<int> cand_losses;
     std::vector<int> cand_totals;
-    const auto [tactical_reason, tactical_points] = tactical_result(board, player);
+    const WeightedPoints tactical_points = tactical_result(board, player).second;
 
     for (const auto& item : kept) {
         const int r = item.r;
@@ -2204,6 +1996,7 @@ RecursiveResult DeepSearch::recursive_impl(
         const double w = item.weight;
         const double candidate_path_w = item.path_weight;
         if (board[r][c] != EMPTY) continue;
+        SearchCancellation::check();
         const bool is_tactical = contains_point(tactical_points, r, c);
         StepContext ctx = make_ctx(board, player, main_player, w, cand_ws, cands,
                                    is_tactical, temp, static_cast<int>(branch.size()));
@@ -2222,7 +2015,7 @@ RecursiveResult DeepSearch::recursive_impl(
         try {
             LineScope line_scope(*this, {r, c});
             with_simulated_move(search_, board, r, c, player, [&]() {
-                finish_extension_step(ctx_branch.back(), board, player, is_tactical && (tactical_reason == "my-vcf-proof" || tactical_reason == "my-vct-proof"));
+                finish_extension_step(ctx_branch.back(), board, player);
                 TreeNodePtr tree_node = remember_position(board, branch);
                 save_extension_state(tree_node, ctx_branch.back());
                 if (tree_node) tree_node->tactical_count = ctx_branch.back().tactical_count;
@@ -2230,19 +2023,13 @@ RecursiveResult DeepSearch::recursive_impl(
                     w, is_tactical, tactical_count, temp);
                 temp_after = resume_temperature(tree_node, player, temp_after,
                                                 static_cast<int>(branch.size()));
-                const bool direct = check_win(board,r,c,player) ||
-                    (is_tactical && (tactical_reason=="my-vcf-proof" || tactical_reason=="my-vct-proof"));
-                const auto proof = direct ? std::nullopt : tactical_proof(search_,opp);
-                if (direct || proof) {
-                    const int winner=direct ? player : proof->winner;
-                    ctx_branch.back().fatal=winner==player;
-                    score=winner==main_player ? WIN_SCORE : -WIN_SCORE;
-                    branch_state=new_branch_state=winner==player ? STATE_WIN : STATE_LOSE;
-                    cw=int(winner==main_player);
-                    cl=1-cw;
-                    c_total=1;
-                    store_proven_move(tree_node,winner,main_player);
-                    return;
+                if (check_win(board, r, c, player)) {
+                    ctx_branch.back().fatal = 1;
+                    score = leaf_score_cached(board, branch, "win", player, ctx_branch);
+                    branch_state = new_branch_state = 1;
+                    cw = 1;
+                    cl = 0;
+                    c_total = 1;
                 } else if (temperature_exhausted(
                                board, opp, temp_after, ctx_branch.back().tactical_count,
                                resume_blocked(tree_node, player),
@@ -2275,8 +2062,8 @@ RecursiveResult DeepSearch::recursive_impl(
                         cl = 0;
                         c_total = 1;
                     } else {
-                        const auto [opp_reason, opp_tactical_points] =
-                            tactical_result(board, opp);
+                        const WeightedPoints opp_tactical_points =
+                            tactical_result(board, opp).second;
                         std::vector<double> opp_cand_ws;
                         for (const auto& p : opp_pts) opp_cand_ws.push_back(p.w);
                         std::vector<WeightedBranch> opp_raw;
@@ -2320,7 +2107,7 @@ RecursiveResult DeepSearch::recursive_impl(
                             try {
                                 LineScope line_scope(*this, {or_, oc});
                                 with_simulated_move(search_, board, or_, oc, opp, [&]() {
-                                    finish_extension_step(ctx_branch.back(), board, opp, opp_is_tactical && (opp_reason == "my-vcf-proof" || opp_reason == "my-vct-proof"));
+                                    finish_extension_step(ctx_branch.back(), board, opp);
                                     TreeNodePtr reply_node =
                                         remember_position(board, branch);
                                     save_extension_state(reply_node, ctx_branch.back());
@@ -2328,8 +2115,7 @@ RecursiveResult DeepSearch::recursive_impl(
                                         reply_node->tactical_count =
                                             ctx_branch.back().tactical_count;
                                     }
-                                    const bool opp_won = check_win(board, or_, oc, opp) ||
-                                        (opp_is_tactical && (opp_reason == "my-vcf-proof" || opp_reason == "my-vct-proof"));
+                                    const bool opp_won = check_win(board, or_, oc, opp);
                                     ctx_branch.back().fatal =
                                         (opp_won || has_forcing_threat(opp)) ? 1 : 0;
                                     if (opp_won) {
@@ -2337,7 +2123,8 @@ RecursiveResult DeepSearch::recursive_impl(
                                             board, branch, "lose", player, ctx_branch);
                                         const int st = 1;
                                         opp_states.push_back(st);
-                                        store_proven_move(reply_node,opp,main_player);
+                                        store_cached_move(reply_node, child, st, 0, 1,
+                                                          1, main_player);
                                         cw += 0;
                                         cl += st == 1 ? 1 : 0;
                                         c_total += 1;
@@ -2439,12 +2226,6 @@ std::optional<MoveResult> DeepSearch::continue_cached_move(
     std::vector<BranchStep>& branch, std::vector<StepContext>& contexts,
     double temperature, double path_weight) {
     if (!node) return std::nullopt;
-    if (!branch.empty()) {
-        if (auto proof=tactical_proof(search_,3-node->mover)) {
-            store_proven_move(node,proof->winner,main_player);
-            return node->move_result;
-        }
-    }
     auto value = node->move_result;
     if (value.has_value()) {
         if (node->continued_epoch == tree_epoch
@@ -2473,12 +2254,6 @@ std::optional<MoveResult> DeepSearch::continue_cached_move(
                                          static_cast<int>(branch.size()),
                                          frontier->before_move);
         if (resume_blocked(node, frontier->player, frontier->before_move)) {
-            if (!value && assist_root_) {
-                const double score = cutoff_leaf(board, node, branch, contexts, main_player,
-                    3-node->mover, frontier->temperature, frontier->path_weight, frontier->before_move);
-                store_cached_move(node, score, STATE_NONE, 0, 0, 1, main_player);
-                return node->move_result;
-            }
             node->continued_epoch = tree_epoch;
             return value;
         }
@@ -2516,13 +2291,6 @@ void DeepSearch::walk_cached_edges(Board& board, const TreeNodePtr& node,
                                    std::vector<BranchStep>& branch,
                                    std::vector<StepContext>& contexts) {
     if (!node) throw std::runtime_error("旧子树回传时缺少节点");
-    if (!branch.empty()) {
-        if (auto proof=tactical_proof(search_,3-node->mover)) {
-            store_proven_move(node,proof->winner,main_player);
-            return;
-        }
-    }
-    if (node->assist_source) import_assist_children(node, main_player);
     activate_tactical_batch(node);
     CompetitionClock* clock = competition_.get();
     bool deferred = false;
@@ -2543,27 +2311,19 @@ void DeepSearch::walk_cached_edges(Board& board, const TreeNodePtr& node,
         auto cit = node->children.find(move_key(edge));
         if (cit != node->children.end()) child = cit->second;
         const auto value = child ? child->move_result : std::nullopt;
-        // A newly inherited proof must be checked on the actual child
-        // position even if the old tree already has a complete value.
-        const bool ready=value && value->complete &&
-            (state_forced(value->state)!=0 || child->continued_epoch==tree_epoch);
-        if (board[edge.r][edge.c] != EMPTY) {
-            throw std::runtime_error("缓存分支包含已占点");
-        }
-        if (ready) {
-            if (!child->terminal && search_.threat_graph) {
-                with_simulated_move(search_,board,edge.r,edge.c,edge.player,[&] {
-                    if (auto proof=tactical_proof(search_,3-edge.player))
-                        store_proven_move(child,proof->winner,main_player);
-                });
-            }
+        if (value.has_value() && value->complete
+            && (state_forced(value->state) != 0
+                || child->continued_epoch == tree_epoch)) {
             ++cache_stats.subtree_hits;
-            if (child->move_result->state==STATE_WIN) {
-                mark_state_cut(node,"cached_winning_reply");
-                broke=true;
+            if (value->state == STATE_WIN) {
+                mark_state_cut(node, "cached_winning_reply");
+                broke = true;
                 break;
             }
             continue;
+        }
+        if (board[edge.r][edge.c] != EMPTY) {
+            throw std::runtime_error("缓存分支包含已占点");
         }
         const WeightedPoints tactical_points = tactical_result(board, edge.player).second;
         const bool is_tactical = contains_point(tactical_points, edge.r, edge.c);
@@ -2591,20 +2351,11 @@ void DeepSearch::walk_cached_edges(Board& board, const TreeNodePtr& node,
         try {
             LineScope line_scope(*this, {edge.r, edge.c});
             with_simulated_move(search_, board, edge.r, edge.c, edge.player, [&]() {
-                const bool five=check_win(board,edge.r,edge.c,edge.player);
-                if (!five) finish_extension_step(contexts.back(), board, edge.player);
+                finish_extension_step(contexts.back(), board, edge.player);
                 current_child = remember_position(board, branch);
                 if (current_child) current_child->tactical_count = count;
                 save_extension_state(current_child, contexts.back());
                 if (current_child != nullptr) {
-                    if (five) {
-                        store_proven_move(current_child,edge.player,main_player);
-                        return;
-                    }
-                    if (auto proof=tactical_proof(search_,3-edge.player)) {
-                        store_proven_move(current_child,proof->winner,main_player);
-                        return;
-                    }
                     const bool vcf_proof = node->selection_reason.has_value()
                         && *node->selection_reason == "my-vcf-proof";
                     if (vcf_proof) {
@@ -2612,7 +2363,11 @@ void DeepSearch::walk_cached_edges(Board& board, const TreeNodePtr& node,
                         const bool in_tactical = tit != node->pos->tactical.end()
                             && contains_point(tit->second.second, edge.r, edge.c);
                         if (in_tactical) {
-                            store_proven_move(current_child,edge.player,main_player);
+                            const bool won = edge.player == main_player;
+                            store_cached_move(current_child,
+                                              won ? WIN_SCORE : -WIN_SCORE,
+                                              STATE_WIN, won ? 1 : 0, won ? 0 : 1, 1,
+                                              main_player);
                         } else {
                             continue_cached_move(board, current_child, main_player,
                                                  branch, contexts, edge.temperature,
@@ -2806,17 +2561,6 @@ std::optional<CachedTurnResult> DeepSearch::cached_turn(
         }
         if (!(actual == *required_roots)) return std::nullopt;
     }
-    if (node->edges && tactical_proof(search_,player)) {
-        CachedTurnResult hit;
-        for (const auto& e : *node->edges)
-            if (e.player==player && board[e.r][e.c]==EMPTY)
-                hit.points.push_back({{e.r,e.c},e.weight});
-        hit.rows=proven_rows(player,hit.points);
-        if (!hit.rows.empty()) {
-            hit.reason=node->selection_reason;
-            return hit;
-        }
-    }
     const GearContext current_gear = gear_context_impl(search_);
     if (node->gear_context.has_value() && *node->gear_context != current_gear) {
         return std::nullopt;
@@ -2998,13 +2742,13 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
         const double w = cands[index].second;
         if (root_pass_.has_value()) root_pass_->root = Point{r, c};
         if (board[r][c] != EMPTY) continue;
-        const bool is_tactical = contains_point(tactical_points, r, c);
         SearchCancellation::check();
+        const bool is_tactical = contains_point(tactical_points, r, c);
         TreeNodePtr entry_node = position_node(board);
         const double entry_temp = resume_temperature(entry_node, player, t0, 0, true);
         const int tactical_count = tactical_count_of({}, entry_node.get());
         const bool direct_win = is_tactical
-            && ((tactical_reason == "my-vcf-proof" || tactical_reason == "my-vct-proof")
+            && (tactical_reason == "my-vcf-proof"
                 || (TACTICAL_FREE_PLIES.has_value() && tactical_reason == "my-five"));
         if (!direct_win
             && (extension_limit_reached(extension_state({}, entry_node.get())[0])
@@ -3042,7 +2786,7 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
         try {
             LineScope line_scope(*this, {r, c});
             with_simulated_move(search_, board, r, c, player, [&]() {
-                finish_extension_step(ctx_branch.back(), board, player, is_tactical && (tactical_reason == "my-vcf-proof" || tactical_reason == "my-vct-proof"));
+                finish_extension_step(ctx_branch.back(), board, player);
                 tree_node = remember_position(board, branch);
                 save_extension_state(tree_node, ctx_branch.back());
                 if (tree_node) tree_node->tactical_count =
@@ -3051,19 +2795,19 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
                     w, is_tactical, tactical_count, entry_temp);
                 temp_after = resume_temperature(tree_node, player, temp_after,
                                                 static_cast<int>(branch.size()));
-                const bool direct = check_win(board,r,c,player) ||
-                    (is_tactical && (tactical_reason=="my-vcf-proof" || tactical_reason=="my-vct-proof"));
-                const auto proof = direct ? std::nullopt : tactical_proof(search_,opp);
-                if (direct || proof) {
-                    const int winner=direct ? player : proof->winner;
-                    ctx_branch.back().fatal=winner==player;
-                    val=winner==main_player ? WIN_SCORE : -WIN_SCORE;
-                    root_state=new_root_state=winner==player ? STATE_WIN : STATE_LOSE;
-                    cw=int(winner==main_player);
-                    cl=1-cw;
-                    c_total=1;
-                    store_proven_move(tree_node,winner,main_player);
-                    return;
+                if (check_win(board, r, c, player)) {
+                    ctx_branch.back().fatal = 1;
+                    val = leaf_score_cached(board, branch, "win", player, ctx_branch);
+                    root_state = new_root_state = 1;
+                    cw = 1;
+                    cl = 0;
+                    c_total = 1;
+                } else if (tactical_reason == "my-vcf-proof" && is_tactical) {
+                    val = WIN_SCORE;
+                    root_state = new_root_state = STATE_WIN;
+                    cw = 1;
+                    cl = 0;
+                    c_total = 1;
                 } else if (temperature_exhausted(
                                board, opp, temp_after,
                                ctx_branch.back().tactical_count,
@@ -3096,7 +2840,8 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
                         cl = 0;
                         c_total = 1;
                     } else {
-                        const auto [opp_reason, opp_tactical_points] = tactical_result(board, opp);
+                        const WeightedPoints opp_tactical_points =
+                            tactical_result(board, opp).second;
                         std::vector<double> opp_cand_ws;
                         for (const auto& p : opp_pts) opp_cand_ws.push_back(p.w);
                         std::vector<WeightedBranch> opp_raw;
@@ -3139,7 +2884,7 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
                             try {
                                 LineScope line_scope(*this, {or_, oc});
                                 with_simulated_move(search_, board, or_, oc, opp, [&]() {
-                                    finish_extension_step(ctx_branch.back(), board, opp, opp_is_tactical && (opp_reason == "my-vcf-proof" || opp_reason == "my-vct-proof"));
+                                    finish_extension_step(ctx_branch.back(), board, opp);
                                     TreeNodePtr reply_node =
                                         remember_position(board, branch);
                                     save_extension_state(reply_node, ctx_branch.back());
@@ -3147,8 +2892,7 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
                                         reply_node->tactical_count =
                                             ctx_branch.back().tactical_count;
                                     }
-                                    const bool opp_won = check_win(board, or_, oc, opp) ||
-                                        (opp_is_tactical && (opp_reason == "my-vcf-proof" || opp_reason == "my-vct-proof"));
+                                    const bool opp_won = check_win(board, or_, oc, opp);
                                     ctx_branch.back().fatal =
                                         (opp_won || has_forcing_threat(opp)) ? 1 : 0;
                                     if (opp_won) {
@@ -3156,7 +2900,8 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
                                             board, branch, "lose", player, ctx_branch);
                                         const int st = 1;
                                         opp_states.push_back(st);
-                                        store_proven_move(reply_node,opp,main_player);
+                                        store_cached_move(reply_node, child, st, 0, 1,
+                                                          1, main_player);
                                         cl += 1;
                                         c_total += 1;
                                     } else {
@@ -3245,12 +2990,7 @@ std::vector<Ranked> DeepSearch::rank_candidates_pass(Board& board, WeightedPoint
 std::vector<Ranked> DeepSearch::rank_candidates_impl_trace(
     Board& board, const WeightedPoints& points, int player, bool trace,
     bool complete_scores) {
-    tactical_work_left_ = 256;
-    discovery_left_ = 128;
     const PosKey root_key = position_key(board);
-    if (root_relief_ && root_relief_key_ == root_key && root_relief_player_ == player && tree_root) {
-        clear_search_cache();
-    }
     if (root_vcf_.has_value() && tree_root
         && !(tree_root->selection_reason.has_value()
              && *tree_root->selection_reason == "my-vcf-proof")) {
@@ -3262,7 +3002,6 @@ std::vector<Ranked> DeepSearch::rank_candidates_impl_trace(
             filtered.push_back(item);
         }
     }
-    if (auto rows=proven_rows(player,filtered); !rows.empty()) return rows;
     std::vector<Candidate> ordered = ordered_candidates(board, player, filtered);
     WeightedPoints ordered_points;
     ordered_points.reserve(ordered.size());
@@ -3270,27 +3009,6 @@ std::vector<Ranked> DeepSearch::rank_candidates_impl_trace(
     for (const auto& cand : ordered) {
         ordered_points.push_back({{cand.r, cand.c}, cand.w});
         requested.push_back(RootConstraint{cand.r, cand.c, player, cand.w});
-    }
-    // Regenerate the root candidates for the new side, then join by move.
-    // Descendants use the normal continuation walker with fresh evaluations.
-    if (assist_root_ && !trace && !tree_root && assist_root_->board == root_key &&
-        !ordered.empty() && !root_vcf_) {
-        tree_root = new_tree_node(root_key);
-        tree_signature = reuse_signature();
-        tree_root->assist_source = assist_root_;
-        tree_root->main_player = player;
-        tree_root->mover = 3-player;
-        tree_root->gear_context = gear_context_impl(search_);
-        tree_root->branch_temperature = initial_temperature();
-        tree_root->edges.emplace();
-        const auto [reason, tactical] = tactical_result(board, player);
-        if (!reason.empty()) tree_root->selection_reason = reason;
-        for (const auto& cand : ordered) {
-            const bool active = contains_point(tactical, cand.r, cand.c);
-            const double t = *tree_root->branch_temperature;
-            tree_root->edges->push_back({cand.r,cand.c,player,cand.w,
-                t-path_temperature_cost(cand.w,active,0,t),1.0});
-        }
     }
     TreeNodePtr old = tree_root;
     bool compatible = old && old->board == root_key && old->edges.has_value();
@@ -3301,7 +3019,6 @@ std::vector<Ranked> DeepSearch::rank_candidates_impl_trace(
         }
         compatible = actual == requested;
     }
-    // proven_rows already handled every usable proof for the requested roots.
     if (compatible && !trace && !root_pass_.has_value()) {
         auto cached = cached_turn(board, player);
         if (cached.has_value()) {
@@ -3340,10 +3057,8 @@ std::vector<Ranked> DeepSearch::rank_candidates_impl_trace(
             const bool inherit_debt = (node == old && node->main_player == player
                 && !node->edges.has_value() && frontier.has_value()
                 && frontier->before_move && !frontier->terminal);
-            // Only cached_turn can resume existing edges with their original
-            // path weights and temperature. A fresh expansion needs a fresh root.
             if ((node->main_player != 0 && node->main_player != player)
-                || (node == old && !inherit_debt)) {
+                || (node == old && !compatible && !inherit_debt)) {
                 tree_root = new_tree_node(root_key);
                 node = tree_root;
                 node->gear_context = gear_context_impl(search_);
@@ -3434,7 +3149,6 @@ void DeepSearch::advance_search_cache(const Board& board, int r, int c, int play
         if (it != previous->children.end()) node = it->second;
     }
     bool hit = false;
-    if (node && node->selection_reason == "vcf-prefix") node.reset();
     if (node) {
         const GearContext current = gear_context_impl(search_);
         const bool gear_ok = !node->gear_context.has_value()
@@ -3481,13 +3195,6 @@ void DeepSearch::set_competition(bool enabled) { competition_enabled_ = enabled;
 
 void DeepSearch::set_root_vcf(std::optional<RootVcf> proof) {
     root_vcf_ = std::move(proof);
-}
-
-void DeepSearch::set_root_relief(std::optional<PosKey> key, int player, VcfPlan plan) {
-    available_lines_.reset();
-    root_relief_key_ = std::move(key);
-    root_relief_player_ = player;
-    root_relief_ = std::move(plan);
 }
 
 void DeepSearch::begin_competition_turn(double started, double seconds) {

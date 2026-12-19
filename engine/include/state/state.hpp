@@ -6,7 +6,6 @@
 #include <chrono>
 #include <compare>
 #include <map>
-#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -18,7 +17,6 @@
 namespace gomoku {
 
 class PatternAnalyzer;
-struct ThreatGraph;
 
 inline constexpr int KILL = 0, THREAT = 1, POTEN = 2, USELESS = 3;
 inline constexpr int DIR_DOUBLE_FOUR = 6, NO_SUBCLASS = 17;
@@ -72,23 +70,6 @@ public:
     };
     using GearThreats = std::set<GearThreat>;
 
-    // 一条去重后的方向威胁。轴和支撑棋子集合用于跨模拟落子跟踪原始威胁。
-    struct TacticalThreatLine {
-        int axis = 0;
-        bool four = false; // 当前已成四，空点落子可成五
-        std::vector<Point> stones;
-        auto operator<=>(const TacticalThreatLine&) const = default;
-    };
-    using TacticalThreatLines = std::map<TacticalThreatLine, Bits>; // 同一支撑线的战术空点
-
-    struct ThreatDelta {
-        int point = -1;
-        int mover = EMPTY;
-        bool released = false;
-        bool operator==(const ThreatDelta&) const = default;
-    };
-    const ThreatDelta& threat_delta() const noexcept { return delta_; }
-
     class Journal {
     public:
         Journal() = default;
@@ -106,7 +87,6 @@ public:
         std::vector<Direction> directions;
         std::vector<Proximity> proximities;
         PositionKey position;
-        ThreatDelta delta;
         std::array<int, 6> mismatches{};
         GearContext gears{};
         std::array<GearThreats, 2> active;
@@ -154,69 +134,6 @@ public:
     [[nodiscard]] static PositionKey position_key(const Board& board) noexcept;
     [[nodiscard]] const Bits& tactical_bits(int player, Tactical kind) const noexcept { return tactical_[player-1][static_cast<int>(kind)]; }
     [[nodiscard]] const Bits& ordinary_bits(int player) const noexcept { return ordinary_[player-1]; }
-    [[nodiscard]] const Bits& four_bits(int player) const noexcept { return fours_[player-1]; }
-    [[nodiscard]] const Bits& vct_three_bits(int player) const noexcept { return vct_threes_[player-1]; }
-    [[nodiscard]] const Bits& fork_bits(int player) const noexcept { return forks_[player-1]; }
-    // Strict upgrades at a second empty point Q, indexed by the setup move P.
-    // The three sets can overlap. only44 is the fast path for the forcing pass.
-    struct Promotions {
-        Bits p44, p43, p33, multiple;
-        Bits all() const noexcept { return p44 | p43 | p33; }
-    };
-    // Stronger immediate threats take precedence when masks overlap.
-    struct AttackSet {
-        Bits immediate;
-        Promotions upgrades;
-        Bits forcing() const noexcept { return immediate | upgrades.p44; }
-        Bits quiet43() const noexcept { return upgrades.p43 & ~forcing(); }
-        Bits quiet33() const noexcept { return upgrades.p33 & ~(forcing() | upgrades.p43); }
-        Bits all() const noexcept { return immediate | upgrades.all(); }
-    };
-    // Snapshot before simulate(), then inspect the actual board. A grade
-    // alone never proves that the advertised upgrade survived the move.
-    struct SetupSnapshot {
-        Bits old43, old33;
-        bool active;
-        SetupSnapshot(const Search& s,int side,bool enabled,const Bits* carry)
-            : active(enabled || carry) {
-            if (active) {
-                old43=s.tactical_bits(side,Tactical::Vcf);
-                old33=s.tactical_bits(side,Tactical::D33);
-                // Re-check the actual grade after blocking. A surviving Q
-                // is usable even if it was already present before the block.
-                if (carry) { old43 &= ~*carry; old33 &= ~*carry; }
-            }
-        }
-        Bits targets(const Search& s,int side,int level,int remaining) const {
-            if (!active) return {};
-            Bits next=s.tactical_bits(side,Tactical::Vcf) & ~old43;
-            if (level==2 && remaining>=2) next |= s.tactical_bits(side,Tactical::D33) & ~old33;
-            return next;
-        }
-    };
-    [[nodiscard]] Bits immediate_attacks(int player) const noexcept {
-        return four_bits(player) | vct_three_bits(player);
-    }
-    [[nodiscard]] AttackSet attack_set(int player, bool include_quiet) const {
-        return {immediate_attacks(player),promotions(player,!include_quiet)};
-    }
-    [[nodiscard]] Promotions promotions(int player, bool only44 = false) const;
-    [[nodiscard]] bool can_support_p44(int player, const Bits& additions, const Bits& blocks) const;
-    [[nodiscard]] Bits fork_blocks(int player, int center) const noexcept;
-    // 每个方向至多四个包含中心的四格窗口，分别保留支撑组。
-    struct ThreeSupports {
-        std::array<Bits,16> groups;
-        int count = 0;
-        bool derived(const Bits& added) const noexcept {
-            for (int j=0;j<count;++j) if ((groups[j]&added).any()) return true;
-            return false;
-        }
-    };
-    [[nodiscard]] ThreeSupports three_supports(int player, int center) const noexcept;
-    // 两个派生查询均隐含攻子并排除应手，可用交换前或刚完成交换的盘面。
-    [[nodiscard]] Bits derived_threes(int player, int attack, int block) const noexcept;
-    // 未受阻且已有三子的五格窗口，返回其中的两个空位（两个攻堵顺序）。
-    [[nodiscard]] Bits derived_fours(int player, int attack, int block) const noexcept;
     [[nodiscard]] std::vector<Point> tactical_points(const Board&, int player, Tactical) const;
     [[nodiscard]] std::vector<Point> tactical_points(const Board&, std::string_view key) const;
     [[nodiscard]] std::map<std::string, std::vector<Point>> candidates(const Board&) const;
@@ -239,16 +156,11 @@ public:
     [[nodiscard]] int ordinary_gear(int player) const noexcept { return gear_enabled ? gear(player) : DEFAULT_GEAR; }
     [[nodiscard]] const GearThreats& gear_active(int player) const noexcept { return active_[player-1]; }
     [[nodiscard]] GearThreats gear_threats(const Board&, int player) const;
-    [[nodiscard]] TacticalThreatLines tactical_threat_lines(const Board&, int player) const;
     bool gear_enabled = GEAR_ENABLED;
     // 与 Python 调参口径一致；非默认权重回退到逐格扫描。配置不属于分支 journal。
     std::array<double, 2> prox_dist_w{1., .5}; // 距离 1, 2
     std::array<double, 2> prox_dir_w{2., .5};  // 同线, 异线
     std::optional<std::chrono::steady_clock::time_point> vcf_deadline;
-    // Select before starting a search. Only affects missing proof continuations.
-    enum class ProofOrder { DepthFirst, PNS, WPNS };
-    ProofOrder proof_order=ProofOrder::WPNS;
-    std::shared_ptr<ThreatGraph> threat_graph;
 
     [[nodiscard]] double proximity(const Board&, int r, int c, int player) const noexcept;
     [[nodiscard]] double proximity_scan(const Board&, int r, int c, int player) const noexcept;
@@ -273,17 +185,12 @@ private:
     std::array<Counts, 2> counts_{};
     std::array<std::array<Bits, 3>, 2> tactical_{};
     std::array<Bits, 2> ordinary_{};
-    std::array<Bits, 2> fours_{};
-    std::array<Bits, 2> vct_threes_{};
-    std::array<Bits, 2> forks_{};
     std::array<std::array<Levels, cell_count>, 2> levels_{};
     std::array<std::array<Sources, cell_count>, 2> sources_{};
     std::array<std::array<double, cell_count>, 2> proximity_{};
     GearContext gears_{3, 3, 0, 0};
     std::array<GearThreats, 2> active_;
-    void advance_tactical_version(int index, int player);
     PositionKey position_;
-    ThreatDelta delta_;
     std::array<int, 6> mismatches_{};
 
     struct Region {

@@ -10,6 +10,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class InteractionTimingTest {
+    @Test fun thinkingDisablesBothEdgesUntilReleased() {
+        for (x in listOf(10f, 90f)) {
+            assertEquals(0, petDropDock(x, 100f, 15f, true))
+            assertEquals(if (x < 50f) -1 else 1, petDropDock(x, 100f, 15f, false))
+        }
+        assertEquals(0, petDropDock(50f, 100f, 15f, false))
+    }
+
+    @Test fun repeatedInteractionsAvoidTheLastReplyEvenAfterExhaustion() {
+        val history = DialogueHistory()
+        val replies = List(12) { history.pick(listOf("a", "b")) }
+        assertTrue(replies.zipWithNext().all { (a, b) -> a != b })
+        assertEquals("a", history.pick(listOf("a")))
+    }
+
     @Test fun smallMovementsDoNotRestartLongPress() {
         val hold = PetHold(5000, 500)
         val moves = listOf(5000L, 5090L, 5250L, 5499L, 5500L, 5550L)

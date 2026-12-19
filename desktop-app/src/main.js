@@ -179,7 +179,7 @@ const state = {
   sceneGame: null,
   petLastActiveAt: Date.now(),
   petDizzyRecoveredAt: 0,
-  g19Timer: null,
+  lastInteractionLine: "",
   petPlayClockAt: 0,
   petMidnightDay: "",
   petG09Timers: [],
@@ -490,10 +490,11 @@ function scheduleThinkMood(delayMs = 450) {
   state.thinkingSeconds = 0;
   state.thinkApologyShown = false;
   const startedAt = Date.now();
+  const speechAtStart = state.petSpeechTimer;
   state.petThinkDelayTimer = setTimeout(() => {
     state.petThinkDelayTimer = null;
     if (state.busy || state.replay?.busy) {
-      if (!state.preserveSpeechOnce && state.petSpeechPriority > 1) clearSpeech();
+      if (state.petSpeechTimer === speechAtStart && !state.preserveSpeechOnce && state.petSpeechPriority > 1) clearSpeech();
       state.preserveSpeechOnce = false;
       if (state.petMood !== "dizzy") setPetMood("think");
     }
@@ -577,6 +578,15 @@ function clearSpeech() {
   }
 }
 
+// End the old bubble only at a physical user action. Timers and commentary
+// still use maySpeak, and an unanswered request always owns the bubble.
+function beginPetInteraction() {
+  if (state.pendingRequest) return false;
+  if (state.petSpeech) state.lastInteractionLine = state.petSpeech;
+  clearSpeech();
+  return true;
+}
+
 function speak(text, mood = "idle", ms = 4200, priority = 3) {
   if (!state.showPet) return;
   const active = state.petSpeech && state.petSpeechUntil > Date.now();
@@ -601,7 +611,7 @@ function speakScene(text, mood, ms, priority, key) {
   state.petSpeechKey = key;
   if (state.petSpeechTimer) clearTimeout(state.petSpeechTimer);
   updatePetDom();
-  if (key && (state.page === "settings" || state.page === "records")) {
+  if (state.page === "settings" || (key && state.page === "records")) {
     state.settingsNotice = state.petSpeech;
     render();
     const notice = state.petSpeech;
@@ -679,7 +689,8 @@ function evalFromAnalyze(res, moverPlayer) {
 
 function pickFresh(list) {
   const fresh = list.filter((line) => !state.usedLines.has(line));
-  const pool = fresh.length ? fresh : list;
+  const alternate = list.filter(line => line !== state.lastInteractionLine);
+  const pool = fresh.length ? fresh : alternate.length ? alternate : list;
   const chosen = pool[Math.floor(Math.random() * pool.length)];
   state.usedLines.add(chosen);
   if (state.usedLines.size > 40) {
@@ -690,6 +701,7 @@ function pickFresh(list) {
 }
 
 const petEvents = createPetEvents({
+  lastInteractionLine: () => state.lastInteractionLine,
   hasRequest: () => Boolean(state.pendingRequest),
   random: () => Math.random(),
   isVoiceOn: () => Boolean(state.petBanter),
@@ -720,12 +732,8 @@ function sceneTurnId() {
   return state.moves.length;
 }
 
-function queueG19(key) {
-  if (state.g19Timer) clearTimeout(state.g19Timer);
-  state.g19Timer = setTimeout(() => {
-    state.g19Timer = null;
-    scene(key, "idle", { turnId: `g19-${Date.now()}` });
-  }, 350);
+function settingsReply(key) {
+  if (beginPetInteraction()) scene(key, "idle", { direct: true });
 }
 
 function sceneRollback(newLen) {
@@ -2162,8 +2170,12 @@ function renderPet() {
   updatePetDom();
 }
 
+function petThinking() {
+  return Boolean(state.busy || state.replay?.busy || state.petMood === "think");
+}
+
 function pickSpriteFile(isDocked) {
-  if (isDocked && !state.petMenuOpen && !state.pendingRequest && state.petMood === "idle") return "whale_peek.png";
+  if (isDocked && !petThinking() && !state.petMenuOpen && !state.pendingRequest && state.petMood === "idle") return "whale_peek.png";
   if (state.petMood === "think") return "whale_think.png";
   if (state.petMood === "smug") return "whale_smug.png";
   if (state.petMood === "panic") return "whale_panic.png";
@@ -2178,14 +2190,14 @@ function updatePetDom() {
   const vh = window.innerHeight;
   const isLeft = state.petPos.x < vw / 2;
   const isNearBottom = state.petPos.y > vh - 310;
-  const isDocked = state.petPos.dock === "left" || state.petPos.dock === "right";
+  const isDocked = !petThinking() && state.petPos.dock !== "none";
   const spriteFile = pickSpriteFile(isDocked);
   const isPeekSprite = spriteFile === "whale_peek.png";
 
   const nextClass = "pet-wrap"
     + ` mood-${state.petMood}`
-    + (state.petPos.dock === "right" ? " docked-right" : "")
-    + (state.petPos.dock === "left" ? " docked-left" : "")
+    + (isDocked && state.petPos.dock === "right" ? " docked-right" : "")
+    + (isDocked && state.petPos.dock === "left" ? " docked-left" : "")
     + (isLeft ? " on-left" : "")
     + (isNearBottom ? " near-bottom" : "")
     + (state.petMenuOpen ? " menu-open" : "")
@@ -2345,7 +2357,9 @@ function attachPetDrag(el) {
     if (e.target.closest("#pet-menu, #pet-request-card")) return;
     e.preventDefault();
     e.stopPropagation();
+    if (state.pendingRequest) return;
     state.petMenuOpen = !state.petMenuOpen;
+    if (state.petMenuOpen) beginPetInteraction();
     state.petLastActiveAt = Date.now();
     const sg = state.sceneGame;
     if (sg) {
@@ -2360,7 +2374,9 @@ function attachPetDrag(el) {
       }
     }
     updatePetDom();
-    if (state.petMenuOpen && !state.busy && !state.replay?.busy) {
+    if (state.petMenuOpen && (state.busy || state.replay?.busy)) {
+      speak(pickFresh(["军师在算啦，再等我一下～", "让我把这几手看完嘛！", "别急，马上就好啦。"]), "think", 2200);
+    } else if (state.petMenuOpen) {
       const tier = getAffinityTier();
       let menuScenePlayed = false;
       if (sg && state.page === "game" && state.started && state.mode === "ai" && sceneMemoryAllowed() && !sg.i01Shown && Math.random() < (petIsSustainedLosing() ? 0.5 : 0.08)) {
@@ -2418,7 +2434,7 @@ function attachPetDrag(el) {
   });
 
   el.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || state.pendingRequest) return;
     if (e.target.closest("#pet-menu, #pet-request-card")) return;
     dragging = true;
     moved = false;
@@ -2505,6 +2521,7 @@ function attachPetDrag(el) {
     el.classList.remove("dragging");
     try { el.releasePointerCapture(e.pointerId); } catch (_) {}
 
+    if (!beginPetInteraction()) { updatePetDom(); return; }
     if (!moved) {
       if (state.busy || state.replay?.busy) {
         state.thinkHarassedPoke = true;
@@ -2551,7 +2568,7 @@ function attachPetDrag(el) {
       state.petLastActiveAt = nowPoke;
       const sgPoke = state.sceneGame;
       let pokeScenePlayed = false;
-      if (sgPoke) {
+      if (++pokeCount < 4 && sgPoke) {
         if (state.petPos.dock !== "none" && !state.petMenuOpen && scene("F06", "idle", { turnId: `f06-${nowPoke}` })) {
           pokeScenePlayed = true;
         } else if ((state.petMood === "dizzy" || nowPoke < state.dizzyHoldUntil) && scene("F03A", "dizzy", { turnId: `f03a-${nowPoke}` })) {
@@ -2570,7 +2587,6 @@ function attachPetDrag(el) {
         triggerPetBounce();
         return;
       }
-      pokeCount += 1;
       const tier = getAffinityTier();
       if (pokeCount >= 4) {
         pokeCount = 0;
@@ -2617,7 +2633,9 @@ function attachPetDrag(el) {
     }
 
     const vw = window.innerWidth;
-    if (state.petPos.x <= 32) {
+    if (petThinking()) {
+      state.petPos.dock = "none";
+    } else if (state.petPos.x <= 32) {
       state.petPos.x = 0;
       state.petPos.dock = "left";
     } else if (state.petPos.x >= vw - 102 - 32) {
@@ -2669,17 +2687,18 @@ function attachPetDrag(el) {
           ]), "dizzy", 4200);
         }
       }
-    } else if (sgDrag && state.page === "game") {
+    } else {
+      const inGame = sgDrag && state.page === "game";
       const nowDrag = Date.now();
       const rect = el.getBoundingClientRect();
       let dragScenePlayed = false;
       // F04：遮住棋盘中央区域的实际棋子
-      const coveredCenter = state.moves.some((m) => Math.abs(m.r - 7) <= 1 && Math.abs(m.c - 7) <= 1 && petRectCoversPoint(rect, m));
+      const coveredCenter = inGame && state.moves.some((m) => Math.abs(m.r - 7) <= 1 && Math.abs(m.c - 7) <= 1 && petRectCoversPoint(rect, m));
       if (coveredCenter && scene("F04", "idle", { turnId: `f04-${nowDrag}` })) {
         dragScenePlayed = true;
       }
       // F07：终局后被拖到实际五连线上
-      if (!dragScenePlayed && state.winner !== null && state.mode === "ai" && state.started && sgDrag && !state.gameTracker?.endedByResign) {
+      if (!dragScenePlayed && state.winner !== null && state.mode === "ai" && state.started && inGame && !state.gameTracker?.endedByResign) {
         const five = petFindFive(state.winner);
         if (five && five.some((pt) => petRectCoversPoint(rect, pt))) {
           const key = state.winner === state.human ? "F07A" : "F07B";
@@ -2700,7 +2719,10 @@ function attachPetDrag(el) {
       }
       // F08A：普通拖放落到屏幕边缘（低频）
       if (!dragScenePlayed && (state.petPos.dock === "left" || state.petPos.dock === "right")) {
-        scene("F08A", "idle", { turnId: `f08a-${nowDrag}` });
+        dragScenePlayed = scene("F08A", "idle", { direct: true });
+      }
+      if (!dragScenePlayed) {
+        speak(pickFresh(["好啦，我就坐这儿～", "咦，换个位置看棋？", "轻点放，小鲸站稳啦！"]), "idle", 3000);
       }
     }
     triggerPetBounce();
@@ -2749,6 +2771,7 @@ function bindEvents() {
     el.addEventListener("click", () => {
       const next = el.dataset.setDark === "1";
       if (state.dark === next) return;
+      beginPetInteraction();
       state.dark = next;
       savePrefs();
       render();
@@ -2767,6 +2790,7 @@ function bindEvents() {
     el.addEventListener("click", () => {
       const next = el.dataset.setBoard;
       if (state.boardTheme === next) return;
+      beginPetInteraction();
       state.boardTheme = next;
       savePrefs();
       render();
@@ -2783,7 +2807,7 @@ function bindEvents() {
       const next = el.dataset.setCoords === "1";
       if (state.showCoords === next) return;
       state.showCoords = next; savePrefs(); render();
-      queueG19("G19C" + (next ? "On" : "Off"));
+      settingsReply("G19C" + (next ? "On" : "Off"));
     });
   });
   app.querySelectorAll("[data-set-nums]").forEach((el) => {
@@ -2791,7 +2815,7 @@ function bindEvents() {
       const next = el.dataset.setNums === "1";
       if (state.showNumbers === next) return;
       state.showNumbers = next; savePrefs(); render();
-      queueG19("G19B" + (next ? "On" : "Off"));
+      settingsReply("G19B" + (next ? "On" : "Off"));
     });
   });
   app.querySelectorAll("[data-set-sound]").forEach((el) => {
@@ -2802,13 +2826,14 @@ function bindEvents() {
       savePrefs();
       if (state.soundEnabled) playStoneSound(false);
       render();
-      queueG19("G19A" + (next ? "On" : "Off"));
+      settingsReply("G19A" + (next ? "On" : "Off"));
     });
   });
   app.querySelectorAll("[data-set-pet]").forEach((el) => {
     el.addEventListener("click", () => {
       const next = el.dataset.setPet === "1";
       const was = state.showPet;
+      if (next !== was) beginPetInteraction();
       state.showPet = next; savePrefs(); render();
       if (next && !was) {
         state.petVoiceReenabledAt = Date.now();
@@ -2820,6 +2845,7 @@ function bindEvents() {
     el.addEventListener("click", () => {
       const next = el.dataset.setBanter === "1";
       const was = state.petBanter;
+      if (next !== was) beginPetInteraction();
       state.petBanter = next; savePrefs(); render();
       if (next && !was) {
         state.petVoiceReenabledAt = Date.now();
@@ -2836,6 +2862,7 @@ function bindEvents() {
     el.addEventListener("click", () => {
       const next = el.dataset.setMemory === "1";
       if (state.memoryEnabled === next) return;
+      beginPetInteraction();
       state.memoryEnabled = next;
       savePrefs();
       invalidateCurrentGameMemory();
@@ -3812,10 +3839,11 @@ async function handleBoardClick(event) {
   if (state.busy && !state.analyzing) {
     if (state.mode === "ai" && state.current !== state.human && state.winner === null) {
       const key = matchScenes.tap(true);
-      if (key) scene(key);
+      if (key && beginPetInteraction()) scene(key, "idle", { direct: true });
     }
     return;
   }
+  if (state.winner !== null || !state.started) beginPetInteraction();
   if (state.winner !== null) {
     const tier = getAffinityTier();
     speak(pickFresh(tier.lv <= 2
@@ -3869,7 +3897,7 @@ async function handleBoardClick(event) {
   const pt = canvasPoint(event.clientX - rect.left, event.clientY - rect.top, rect.width);
   if (pt && state.moves.some(m => m.r === pt.r && m.c === pt.c)) {
     const key = matchScenes.tap(false);
-    if (key) scene(key);
+    if (key && beginPetInteraction()) scene(key, "idle", { direct: true });
     return;
   }
   if (pt) await playMove(pt, false);
@@ -4142,20 +4170,18 @@ async function analyzeCurrent() {
   if (state.busy) return;
   if (state.mode === "ai" && state.current !== state.human) return;
   const gen = state.gameGen;
+  beginPetInteraction();
   const seq = ++state.analysisSeq;
   const player = state.current;
   state.analyzing = true;
   state.busy = true;
   state.error = null;
   const sgA = state.sceneGame;
-  const panelGreeted = sgA?.i01Pending;
   if (sgA) { sgA.menuHadAnalyze = true; sgA.i01Pending = false; sgA.menuToggleCount = 0; }
   // 请求时提示（P2），正式结果到来时由 P1 让位。
   if (state.mode === "ai" && sceneMemoryAllowed() && sgA) {
     let reqScenePlayed = false;
-    if (panelGreeted) {
-      state.preserveSpeechOnce = true;
-    } else if (sgA.aiResignRejected) {
+    if (sgA.aiResignRejected) {
       reqScenePlayed = scene("I04", "think", { turnId: `i04-${state.moves.length}-${seq}` });
     } else if (petIsSustainedLosing() || Math.random() < 0.08) {
       const tr = state.gameTracker?.tracking;
@@ -4168,6 +4194,10 @@ async function analyzeCurrent() {
     sgA.humanTurnRequested = { ...(sgA.humanTurnRequested || {}), [(sgA.humanTurnCount || 0) + 1]: true };
   } else if (state.mode === "local" && sgA) {
     sgA.localAssistLog = [...(sgA.localAssistLog || []), player].slice(-4);
+  }
+  if (!state.petSpeech) {
+    speak(pickFresh(["让我瞧瞧这一步～", "我再往后算几手。", "好，我看看棋盘。"]), "think", 2200);
+    state.preserveSpeechOnce = true;
   }
   scheduleThinkMood();
   render();
@@ -4322,6 +4352,7 @@ async function analyzeCurrent() {
 }
 
 async function undoMove() {
+  if (!beginPetInteraction()) return;
   const gen = state.gameGen;
   const tier = getAffinityTier();
   if (state.mode === "ai" && state.undoCount >= tier.maxUndos) {
@@ -4399,6 +4430,7 @@ async function undoMove() {
 }
 
 async function handleDrawOffer() {
+  if (!beginPetInteraction()) return;
   const gen = state.gameGen;
   if (state.mode !== "ai") {
     state.winner = 0;
@@ -4720,6 +4752,7 @@ function petReplayStepScene(rp) {
 }
 
 async function analyzeReplay() {
+  if (!beginPetInteraction()) return;
   const rp = state.replay;
   rp.busy = true;
   rp.error = null;

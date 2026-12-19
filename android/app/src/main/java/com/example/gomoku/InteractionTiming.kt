@@ -24,3 +24,10 @@ internal class PetHold(downTime: Long, timeout: Long) {
     private val deadline = downTime + timeout
     fun remaining(now: Long): Long = (deadline - now).coerceAtLeast(0L)
 }
+
+internal fun petDropDock(x: Float, travel: Float, limit: Float, thinking: Boolean): Int = when {
+    thinking -> 0
+    x <= limit -> -1
+    x >= travel - limit -> 1
+    else -> 0
+}

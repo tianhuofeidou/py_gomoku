@@ -854,7 +854,11 @@ internal class DialogueHistory(lines: List<String> = emptyList()) {
         val rendered = lines.map { template ->
             touchPrompt(values.fold(template) { line, (name, value) -> line.replace("{$name}", value.toString()) })
         }
-        val chosen = rendered.filterNot(used::contains).ifEmpty { rendered }.random()
+        val chosen = rendered.filterNot(used::contains).ifEmpty {
+            val previous = used.lastOrNull()
+            rendered.filterNot { it == previous }.ifEmpty { rendered }
+        }.random()
+        used.remove(chosen)
         used.add(chosen)
         if (used.size > 40) used.remove(used.first())
         return chosen

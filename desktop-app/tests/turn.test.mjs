@@ -197,7 +197,8 @@ test("a pending request owns the bubble until answered",()=>{
 function interactiveGame(invoke) {
   const app = {};
   const board = {getBoundingClientRect:()=>({width:450,left:0,top:0})};
-  const ctx = {...rules,...match,...events,...controls,...bank, window:{addEventListener(){},__TAURI__:{core:{invoke}}},
+  const ctx = {...rules,...match,...events,...controls,...bank, window:{innerWidth:800,innerHeight:700,addEventListener(){},__TAURI__:{core:{invoke}}},
+    performance:{now:()=>100},requestAnimationFrame:()=>1,
     document:{querySelector:q=>q==="#board"?board:q==="#app"?app:null}, Image:class {},
     crypto:{randomUUID:()=>"test"}, localStorage:{getItem(){return null;},setItem(){}},
     setTimeout(){}, clearTimeout(){}, clearInterval(){}, setInterval(){}};
@@ -206,7 +207,7 @@ function interactiveGame(invoke) {
     scheduleThinkMood = clearThinkMood = schedulePlayerIdleReminder = () => {};
     render = () => { if(state.page === "records") renderRecords(); };
     Math.random = () => 0;
-    ({state, handleAction, handleBoardClick, analyzeCurrent, playMove, app})`, ctx);
+    ({state, handleAction, handleBoardClick, analyzeCurrent, playMove, app, attachPetDrag, pickSpriteFile, speakResult, settingsReply})`, ctx);
   Object.assign(g.state,{mode:"ai",human:1,current:1,started:true,page:"game",showPet:true,
     petBanter:true,soundEnabled:false,memoryEnabled:true,petProactive:false,
     moves:Array.from({length:12},(_,i)=>({r:4+i%3,c:i,player:i%2+1}))});
@@ -382,4 +383,82 @@ test("repeated start does not duplicate reset and an obsolete reset cannot start
   await latest;
   assert.equal(g.state.started,true);
   assert.equal(g.state.busy,false);
+});
+
+function petGestures() {
+  const g = interactiveGame(()=>assert.fail("unexpected IPC"));
+  const events = {};
+  g.state.moves = [];
+  g.state.petPos = {x:100,y:100,dock:"none"};
+  g.attachPetDrag({
+    addEventListener(type, fn) { events[type] = fn; },
+    classList:{add(){},remove(){}},style:{},querySelector:()=>null,
+    getBoundingClientRect:()=>({left:0,top:100,width:102,height:144}),
+    setPointerCapture(){},releasePointerCapture(){},
+  });
+  const fire = (type, x=100) => events[type]({
+    button:0, pointerId:1, clientX:x, clientY:100, target:{closest:()=>false},
+    preventDefault(){}, stopPropagation(){},
+  });
+  g.drag = (...path) => {
+    fire("pointerdown");
+    for (const x of path) fire("pointermove", x);
+    fire("pointerup");
+  };
+  g.menu = () => fire("contextmenu");
+  return g;
+}
+
+test("thinking blocks peek and edge snap even with an idle sprite", () => {
+  const g = petGestures(), s = g.state;
+  s.petMood = "idle";
+  assert.equal(g.pickSpriteFile(true), "whale_peek.png");
+  s.replay = {busy:true};
+  assert.notEqual(g.pickSpriteFile(true), "whale_peek.png");
+  s.replay = null;
+  s.busy = true;
+  assert.notEqual(g.pickSpriteFile(true), "whale_peek.png");
+  g.drag(12);
+  assert.equal(s.petPos.x, 12);
+  assert.equal(s.petPos.dock, "none");
+  assert.ok(s.petSpeech);
+  s.busy = false;
+  g.drag(90);
+  assert.equal(s.petPos.dock, "left");
+});
+
+test("gestures interrupt results and one another but respect pending and mute", () => {
+  const g = petGestures(), s = g.state;
+  s.petPos.dock = "left";
+  g.speakResult("result", "idle", 5000);
+  for (let i=0; i<4; i++) {
+    const previous = s.petSpeech;
+    g.drag();
+    assert.ok(s.petSpeech);
+    assert.notEqual(s.petSpeech, previous);
+  }
+  assert.match(s.petSpeech,/再戳|复读机|好痒|够啦/);
+  s.busy = true;
+  g.menu();
+  assert.match(s.petSpeech,/军师|看完|别急/);
+  g.drag(150,90,160,80);
+  assert.match(s.petSpeech,/毛线|天旋地转|好晕/);
+  const last = s.petSpeech;
+  s.pendingRequest = {type:"draw"};
+  g.drag();
+  assert.equal(s.petSpeech, last);
+  s.pendingRequest = null;
+  s.petBanter = false;
+  g.drag();
+  assert.equal(s.petSpeech, "");
+});
+
+test("settings reply on each toggle during the same turn", () => {
+  const g = petGestures();
+  g.settingsReply("G19AOn");
+  const first = g.state.petSpeech;
+  assert.ok(first);
+  g.settingsReply("G19AOff");
+  assert.ok(g.state.petSpeech);
+  assert.notEqual(g.state.petSpeech, first);
 });

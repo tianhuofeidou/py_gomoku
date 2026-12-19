@@ -28,21 +28,6 @@ void equal_state(const Search& a, const Search& b, const Board& board, bool exac
         }
         for (int i = 0; i < Search::cell_count; ++i) {
             const int r = i/SIZE, c = i%SIZE;
-            const int grade = b.subclass(p,r,c);
-            bool fork = false;
-            if (grade >= 1 && grade <= 3) {
-                Board probe = board;
-                probe[r][c] = p;
-                const auto exits = Search::five_points(probe,r,c,p);
-                fork = exits.size() > 1;
-                Search::Bits blocks;
-                blocks.set(i);
-                for (auto [x,y] : exits) blocks.set(x*SIZE+y);
-                check(a.fork_blocks(p,i) == blocks, "window mask matches simulated defenses");
-            }
-            check(a.fork_bits(p)[i] == fork, "fork bitmap matches explicit winning exits");
-            check(a.vct_three_bits(p)[i] == (grade == 4 || (grade >= 9 && grade <= 12)),
-                  "incremental VCT threes match rebuilt grades");
             check(a.proximity(board, r, c, p) == b.proximity(board, r, c, p), "proximity table");
             check(a.proximity(board, r, c, p) == a.proximity_scan(board, r, c, p), "proximity scan reference");
             if (exact_restore || board[r][c] == EMPTY) {
@@ -169,40 +154,6 @@ void test_same_axis_double_four() {
     }
 }
 
-void test_fork_exits_change_without_regrading() {
-    for (int p : {BLACK,WHITE}) {
-        Board board{};
-        Search s;
-        board[7][6] = board[7][8] = p;
-        s.rebuild_all(board);
-        const int center = 7*SIZE+7;
-        Search::Bits added;
-        check(!s.three_supports(p,center).derived(added), "opening three is independent");
-        added.set(center-1).set(center+1);
-        check(s.three_supports(p,center).derived(added), "two added supports produce a three");
-        {
-            auto left = s.simulate(board,7,5,3-p);
-            auto right = s.simulate(board,7,9,3-p);
-            check(!s.three_supports(p,center).derived(added), "blocked windows lose both supports");
-        }
-        check(s.three_supports(p,center).derived(added), "undo restores multi-root dependency");
-        board[7][5] = board[7][6] = board[7][8] = p;
-        board[5][7] = board[6][7] = p;
-        s.rebuild_all(board);
-        const int i = 7*SIZE+7;
-        const auto before = s.fork_blocks(p,i);
-        check(s.subclass(p,7,7)==1 && before.count()==3, "horizontal fork");
-        {
-            const auto move = s.simulate(board,8,7,p);
-            auto expected = before;
-            expected.set(4*SIZE+7).set(9*SIZE+7);
-            check(s.subclass(p,7,7)==1 && s.fork_bits(p)[i] && s.fork_blocks(p,i)==expected,
-                  "second axis adds exits without changing live-four grade");
-        }
-        check(s.fork_blocks(p,i)==before, "rollback restores original exits");
-    }
-}
-
 void test_gears_and_dedup() {
     for (const int p : {BLACK, WHITE}) {
         const int opp = 3-p;
@@ -260,6 +211,5 @@ int main() {
     test_same_level_changes_source();
     test_defensible_d34();
     test_same_axis_double_four();
-    test_fork_exits_change_without_regrading();
     test_gears_and_dedup();
 }

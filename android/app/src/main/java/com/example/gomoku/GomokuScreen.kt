@@ -98,7 +98,7 @@ fun GomokuApp(model: GomokuViewModel = viewModel()) {
                             }
                             page == "settings" -> {
                                 TopBar("设置", { navigate("game") }, "返回", { navigate("records") }, "记忆")
-                                SettingsContent(game, prefs, model)
+                                SettingsContent(game, prefs, model, pet.speech)
                             }
                             else -> {
                                 TopBar("棋逢小鲸", { navigate("records") }, "记忆", { navigate("settings") }, "设置")
@@ -114,8 +114,8 @@ fun GomokuApp(model: GomokuViewModel = viewModel()) {
                     XiaojingPet(
                         state = pet, visible = prefs.showPet, pending = pet.pending.takeIf { review == null },
                         expanded = assist,
-                        onOpen = { if (!assist) { assist = true; model.openAssist() } },
-                        busy = game.busy,
+                        onOpen = { if (!assist && pet.pending == null) { assist = true; model.openAssist() } },
+                        busy = game.busy || review?.busy == true,
                         onPoke = { peek -> model.poke(peek) },
                         onShake = model::shake,
                         onDragEnd = { drop ->
@@ -287,7 +287,7 @@ private fun Action(label: String, enabled: Boolean, modifier: Modifier = Modifie
 }
 
 @Composable
-private fun SettingsContent(game: GameUiState, prefs: GamePreferences, model: GomokuViewModel) {
+private fun SettingsContent(game: GameUiState, prefs: GamePreferences, model: GomokuViewModel, speech: String) {
     var confirmAction by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -318,6 +318,9 @@ private fun SettingsContent(game: GameUiState, prefs: GamePreferences, model: Go
             Choice("显示手数", "关闭", "显示", prefs.showNumbers) { value -> model.updatePreferences { it.copy(showNumbers = value) } }
             Choice("棋盘坐标", "关闭", "A-O / 1-15", prefs.showCoords) { value -> model.updatePreferences { it.copy(showCoords = value) } }
             Choice("落子音效", "静音", "开启", prefs.sound) { value -> model.updatePreferences { it.copy(sound = value) } }
+            if (prefs.showPet && prefs.banter && speech.isNotEmpty()) {
+                Text(speech, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+            }
         }
         WarmCard(Modifier.fillMaxWidth()) {
             Text("小鲸桌宠", fontWeight = FontWeight.Bold)

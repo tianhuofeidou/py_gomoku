@@ -138,7 +138,8 @@ export function createPetEvents(host) {
       if (vars[name] === undefined || vars[name] === null || vars[name] === "") return null;
     }
     const fresh = lines.filter((line) => !usedLines.has(line));
-    const pool = fresh.length ? fresh : lines;
+    const alternate = lines.filter(line => line !== host.lastInteractionLine?.());
+    const pool = fresh.length ? fresh : alternate.length ? alternate : lines;
     let text = pool[Math.floor(random() * pool.length)];
     for (const [name, value] of Object.entries(vars)) {
       text = text.split(`{${name}}`).join(String(value));
@@ -161,13 +162,13 @@ export function createPetEvents(host) {
       if (game.hiddenChainPlayed.has(chain)) return false;
     }
     const now = Date.now();
-    if (priority >= PRIORITY.P4 && now - (game.lastAsideAt || 0) < 20000) return false;
+    if (!opts.direct && priority >= PRIORITY.P4 && now - (game.lastAsideAt || 0) < 20000) return false;
     const cooldownMs = opts.cooldownMs ?? 0;
     const last = cooldowns.get(key) || 0;
     if (cooldownMs > 0 && now - last < cooldownMs) return false;
     const active = host.getSpeechUntil() > now && Boolean(host.getSpeech());
     if (!maySpeak(priority, active ? host.getSpeechPriority() : null, host.hasRequest?.())) return false;
-    if (opts.turnId !== undefined && priority >= PRIORITY.P3) {
+    if (!opts.direct && opts.turnId !== undefined && priority >= PRIORITY.P3) {
       if (game.flags.lastProactiveTurn === opts.turnId && !opts.allowSameTurn) return false;
     }
     return { priority, now };
@@ -187,9 +188,9 @@ export function createPetEvents(host) {
     host.speakLine(rendered.text, mood, ms, gate.priority, key);
     cooldowns.set(key, gate.now);
     game.lastSceneAt = gate.now;
-    if (gate.priority >= PRIORITY.P4) game.lastAsideAt = gate.now;
+    if (!opts.direct && gate.priority >= PRIORITY.P4) game.lastAsideAt = gate.now;
     if (opts.hidden) game.hiddenChainPlayed.add(opts.chain ?? "default");
-    if (opts.turnId !== undefined && gate.priority >= PRIORITY.P3) game.flags.lastProactiveTurn = opts.turnId;
+    if (!opts.direct && opts.turnId !== undefined && gate.priority >= PRIORITY.P3) game.flags.lastProactiveTurn = opts.turnId;
     return true;
   }
 

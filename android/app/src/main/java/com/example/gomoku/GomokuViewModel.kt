@@ -140,7 +140,6 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     private var pendingG08Key: String? = null
     private var lastForegroundAt = 0L
     private var longIdleJob: Job? = null
-    private var g19Job: Job? = null
     private var replaySeekJob: Job? = null
     private var lastUserActionAt = System.currentTimeMillis()
     private var analysisFailedOnce = false
@@ -532,6 +531,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     fun updatePreferences(change: (GamePreferences) -> GamePreferences) {
         val before = prefs.value
         val next = change(before)
+        if (before != next) beginPetInteraction()
         prefs.value = next
         if (!next.banter || !next.showPet) invalidateDialogue()
         val petShown = !before.showPet && next.showPet
@@ -547,13 +547,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             before.showCoords != next.showCoords -> if (next.showCoords) "G19COn" else "G19COff"
             else -> null
         }
-        if (g19Key != null) {
-            g19Job?.cancel()
-            g19Job = viewModelScope.launch {
-                delay(350L)
-                scene(g19Key, PetMood.IDLE, duration = 3400)
-            }
-        }
+        if (g19Key != null) scene(g19Key, PetMood.IDLE, duration = 3400, direct = true)
         save()
     }
 
@@ -574,11 +568,13 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     fun place(r: Int, c: Int) {
         val before = game.value
         if (before.winner != null && !before.busy && whale.value.pending == null) {
+            if (!beginPetInteraction()) return
             speak(if (level.number <= 2) Lines.endedClickLow else Lines.endedClickHigh, PetMood.IDLE, 3400)
             bounce()
             return
         }
         if (!before.started && before.winner == null && !before.busy) {
+            if (!beginPetInteraction()) return
             speak(
                 listOf(
                     "还没点下面「开始」就想偷跑落子呀？",
@@ -593,11 +589,11 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         val placingDuringAnalysis = before.busy && before.analyzing
         if (!canPlaceNow()) {
             if (before.busy && before.mode == "ai" && before.current != before.human && whale.value.pending == null)
-                matchScenes.tap(true)?.let { scene(it) }
+                matchScenes.tap(true)?.let { if (beginPetInteraction()) scene(it, direct = true) }
             return
         }
         if (before.moves.any { it.r == r && it.c == c }) {
-            matchScenes.tap(false)?.let { scene(it) }
+            matchScenes.tap(false)?.let { if (beginPetInteraction()) scene(it, direct = true) }
             return
         }
         if (placingDuringAnalysis) cancelActiveAnalysis()
@@ -695,12 +691,15 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun analyze() {
-        if (!canPlay()) return
+        if (!canPlay() || !beginPetInteraction()) return
         val before = game.value
         lastUserActionAt = System.currentTimeMillis()
         dismissedAssistToggles = 0
         assistTouched = false
-        if (before.mode == "ai" && !i01PendingClose) preAnalyzeScenes()
+        if (before.mode == "ai") preAnalyzeScenes()
+        if (whale.value.speech.isEmpty()) {
+            preserveSpeechOnce = speak(listOf("让我瞧瞧这一步～", "我再往后算几手。", "好，我看看棋盘。"), PetMood.THINK, 2200)
+        }
         i01PendingClose = false
         act("分析失败", analysis = true) {
             val ev = evaluate(main, game.value.current)
@@ -797,7 +796,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun undo() {
-        if (!actionAllowed()) return
+        if (!actionAllowed() || !beginPetInteraction()) return
         val before = game.value
         lastUserActionAt = System.currentTimeMillis()
         val hadSuggestion = before.mode == "ai" && (before.suggestion != null || pendingAdoptedAdv != null)
@@ -866,7 +865,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun offerDraw() {
-        if (!actionAllowed()) return
+        if (!actionAllowed() || !beginPetInteraction()) return
         act("求和失败") {
             val before = game.value
             if (before.mode != "ai") {
@@ -1730,7 +1729,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
 
     fun analyzeReplay() {
         val current = replayPage.value ?: return
-        if (current.busy || game.value.busy) return
+        if (current.busy || game.value.busy || !beginPetInteraction()) return
         lastUserActionAt = System.currentTimeMillis()
         if (replayAnalyzedStep == current.step) replayAnalyzeRepeat++ else {
             replayAnalyzedStep = current.step
@@ -1768,8 +1767,18 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun beginPetInteraction(): Boolean {
+        if (!ready || whale.value.pending != null) return false
+        speech?.cancel()
+        speechUntil = 0L
+        speechPriority = 0
+        deferredKey = null
+        whale.value = whale.value.copy(speech = "", mood = if (game.value.busy || replayPage.value?.busy == true) PetMood.THINK else PetMood.IDLE)
+        return true
+    }
+
     fun poke(peek: Boolean = false) {
-        if (whale.value.pending != null || !ready) return
+        if (!beginPetInteraction()) return
         val now = System.currentTimeMillis()
         if (game.value.busy || replayPage.value?.busy == true) {
             lastUserActionAt = now
@@ -1790,6 +1799,14 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             bounce()
+            return
+        }
+        if (++pokeCount >= 4) {
+            pokeCount = 0
+            lastUserActionAt = now
+            speak(Lines.pokeAngry, PetMood.PANIC, 3600)
+            bounce()
+            save()
             return
         }
         if (now < dizzyUntil && scene("F03A", PetMood.DIZZY, duration = 3400)) {
@@ -1813,17 +1830,14 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         if (longAway && scene("G04A", PetMood.IDLE, duration = 3800)) {
             bounce(); save(); return
         }
-        if (++pokeCount == 4) {
-            pokeCount = 0
-            speak(Lines.pokeAngry, PetMood.PANIC, 3600)
-        } else if (level.number >= 4) speak(Lines.pokeHigh, duration = 3400)
+        if (level.number >= 4) speak(Lines.pokeHigh, duration = 3400)
         else speak(Lines.pokeLow, PetMood.SMUG, 3400)
         bounce()
         save()
     }
 
     fun shake() {
-        if (!ready) return
+        if (!beginPetInteraction()) return
         val now = System.currentTimeMillis()
         affinity(-1)
         if (game.value.busy || replayPage.value?.busy == true) {
@@ -1861,6 +1875,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             dragDocks.clear()
             return
         }
+        if (!beginPetInteraction()) return
         dragDocks.addLast(now to drop.dock)
         while (dragDocks.isNotEmpty() && now - dragDocks.first().first > 20_000L) dragDocks.removeFirst()
         if (coveredCenter && scene("F04", PetMood.IDLE, duration = 3600)) return
@@ -1875,11 +1890,16 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
             dragDocks.clear()
             return
         }
-        if (drop.dock != 0) scene("F08A", PetMood.IDLE, duration = 3600)
+        if (drop.dock != 0 && scene("F08A", PetMood.IDLE, duration = 3600, direct = true)) return
+        speak(listOf("好啦，我就坐这儿～", "咦，换个位置看棋？", "轻点放，小鲸站稳啦！"), PetMood.IDLE, 3000)
     }
 
     fun openAssist() {
-        if (game.value.busy || replayPage.value?.busy == true) return
+        if (!beginPetInteraction()) return
+        if (game.value.busy || replayPage.value?.busy == true) {
+            speak(listOf("军师在算啦，再等我一下～", "让我把这几手看完嘛！", "别急，马上就好啦。"), PetMood.THINK, 2200)
+            return
+        }
         lastUserActionAt = System.currentTimeMillis()
         val local = (replayPage.value?.record?.mode ?: game.value.mode) != "ai"
         val inReplay = replayPage.value != null
@@ -2124,6 +2144,7 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
     private fun scene(
         key: String, mood: PetMood = PetMood.IDLE,
         values: Array<Pair<String, Any>> = emptyArray(), duration: Long = 4200,
+        direct: Boolean = false,
     ): Boolean {
         if (!ready || !prefs.value.banter || !prefs.value.showPet) return false
         if (whale.value.pending != null) return false
@@ -2132,10 +2153,10 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         val priority = if (key == "B07" && game.value.winner != null) 1 else scenePriority(key)
         val now = System.currentTimeMillis()
         val ply = game.value.moves.size
-        if (priority >= 3 && ply > 0 && lastScenePly == ply) return false
-        if (priority >= 4 && now < sceneCooldownUntil) return false
+        if (!direct && priority >= 3 && ply > 0 && lastScenePly == ply) return false
+        if (!direct && priority >= 4 && now < sceneCooldownUntil) return false
         val ok = speak(lines, mood, duration, values, priority)
-        if (ok && priority >= 3) {
+        if (!direct && ok && priority >= 3) {
             lastScenePly = ply
             if (priority >= 4) sceneCooldownUntil = now + 20_000L
         }
@@ -2501,10 +2522,11 @@ class GomokuViewModel(application: Application) : AndroidViewModel(application) 
         val startedAt = System.currentTimeMillis()
         thinkApologyShown = false
         thinkTimerJob?.cancel()
+        val speechAtStart = speech
         val timer = viewModelScope.launch {
             delay(Rules.THINK_DELAY_MS)
             if (gen == generation && token == evaluationToken) {
-                if (!preserveSpeechOnce && speechPriority > 1) {
+                if (speech === speechAtStart && !preserveSpeechOnce && speechPriority > 1) {
                     speech?.cancel()
                     whale.value = whale.value.copy(speech = "")
                 }
